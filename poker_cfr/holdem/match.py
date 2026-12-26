@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .betting import STACK
 from .engine import play_hand
 
 
@@ -32,7 +33,7 @@ class MatchResult:
         return f"{self.bb100:+8.1f} bb/100  (95% CI {lo:+.1f} to {hi:+.1f}, {self.hands:,} hands)"
 
 
-def duplicate_match(hero, villain, deals: int, seed: int = 0, progress=None) -> MatchResult:
+def duplicate_match(hero, villain, deals: int, seed: int = 0, progress=None, stack: int = STACK) -> MatchResult:
     rng = np.random.default_rng(seed)
     per_deal = np.empty(deals)
     for d in range(deals):
@@ -40,8 +41,8 @@ def duplicate_match(hero, villain, deals: int, seed: int = 0, progress=None) -> 
         swapped = cards[2:4] + cards[0:2] + cards[4:]
         total = 0.0
         for c in (cards, swapped):
-            total += play_hand(hero, villain, c).payoff()
-            total -= play_hand(villain, hero, c).payoff()
+            total += play_hand(hero, villain, c, stack=stack).payoff()
+            total -= play_hand(villain, hero, c, stack=stack).payoff()
         per_deal[d] = total / 4.0
         if progress and (d + 1) % progress == 0:
             print(f"    {d + 1:,} deals: {per_deal[:d + 1].mean():+.1f} bb/100", flush=True)

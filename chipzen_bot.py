@@ -1,0 +1,109 @@
+"""The hold'em bot as a Chipzen remote bot.
+
+    pip install -e .            (once, from this folder)
+    pip install chipzen-bot
+    chipzen run-external chipzen_bot.py
+
+`chipzen run-external` reads your bot id and token from a chipzen.toml in this
+folder:
+
+    [external_api]
+    bot_id = "<your bot's id from chipzen.ai>"
+    token = "cz_extbot_..."
+
+chipzen.toml is in .gitignore so the token never ends up on GitHub.
+
+Every match gets a fresh GameTheoryBot, so what it learns about one opponent
+stays in that match. The blueprints and the preflop table load once, when this
+file is imported, and the compiled code is warmed up before the first match so
+no early decision runs into the clock.
+"""
+
+from __future__ import annotations
+
+import time
+
+from chipzen import Action, Bot, GameState
+
+from poker_cfr.holdem.allin import PreflopTable
+from poker_cfr.holdem.arena import ArenaPlayer, load_agents
+
+TABLE = PreflopTable.load()
+
+
+def _agents():
+    # a fresh set of agents per match (they keep per-hand state), sharing the loaded strategies
+    return load_agents(search=True, seed=int(time.time() * 1000) % 2**31)
+
+
+def _warm_up():
+    """Run one of each kind of decision so numba compiles everything now, not mid-match."""
+    from poker_cfr.holdem.arena_sim import AlwaysAllIn, Dealer
+    p = ArenaPlayer(_agents(), TABLE)
+    Dealer([p, AlwaysAllIn()], stack=2_000, sb=50, bb=100, hand_cap=6, seed=1).play()
+    Dealer([p, AlwaysAllIn()], stack=10_000, sb=50, bb=100, hand_cap=3, seed=2).play()
+
+
+class GameTheoryBot(Bot):
+    def __init__(self):
+        self.player = ArenaPlayer(_agents(), TABLE, seed=int(time.time() * 1000) % 2**31)
+        self.dealer = 0
+
+    def on_match_start(self, match_info: dict) -> None:
+        seat = match_info.get("your_seat")
+        if seat is None:
+            seat = next((s["seat"] for s in match_info.get("seats", []) if s.get("is_self")), 0)
+        self.player.match_start(match_info.get("game_config", {}), int(seat))
+
+    def on_reconnected(self, message: dict) -> None:
+        seat = message.get("your_seat")
+        if seat is None:
+            seat = next((s["seat"] for s in message.get("seats", []) if s.get("is_self")), 0)
+        self.player.match_start(message.get("game_config", {}), int(seat))
+
+    def on_round_start(self, message: dict) -> None:
+        state = message.get("state", {}) or {}
+        self.dealer = int(state.get("dealer_seat", 0))
+        self.player.round_start(state)
+
+    def on_round_result(self, message: dict) -> None:
+        self.player.round_result(message.get("result", {}) or {})
+
+    def decide(self, state: GameState) -> Action:
+        if self.player.hand is None or self.player.hand.number != state.hand_number:
+            # joined mid-hand after a reconnect: rebuild what round_start would have said
+            me = state.your_seat
+            now = {me: state.your_stack, 1 - me: state.opponent_stacks[0] if state.opponent_stacks else 0}
+            self.player.round_start({"hand_number": state.hand_number, "dealer_seat": state.dealer_seat,
+                                     "your_hole_cards": [str(c) for c in state.hole_cards],
+                                     "stacks": [now[i] + _put_in(state, i) for i in (0, 1)]})
+        action, amount = self.player.decide({
+            "phase": state.phase, "board": [str(c) for c in state.board],
+            "your_hole_cards": [str(c) for c in state.hole_cards], "pot": state.pot,
+            "your_stack": state.your_stack, "opponent_stacks": list(state.opponent_stacks),
+            "to_call": state.to_call, "min_raise": state.min_raise, "max_raise": state.max_raise,
+            "valid_actions": list(state.valid_actions), "action_history": list(state.action_history)})
+        if action == "raise":
+            return Action.raise_to(int(amount))
+        return {"fold": Action.fold, "check": Action.check, "call": Action.call}[action]()
+
+
+def _put_in(state, seat):
+    """Chips a seat has put into the current hand, from the action history."""
+    total = 0
+    street_bet = {}
+    for e in state.action_history:
+        if int(e.get("seat", -1)) != seat:
+            continue
+        a, amt, ph = e.get("action"), int(e.get("amount", 0)), e.get("phase")
+        if a in ("post_small_blind", "post_big_blind", "post_ante", "call"):
+            total += amt
+            street_bet[ph] = street_bet.get(ph, 0) + amt
+        elif a == "raise":
+            total += amt - street_bet.get(ph, 0)
+            street_bet[ph] = amt
+    return total
+
+
+if __name__ != "__main__":
+    _warm_up()

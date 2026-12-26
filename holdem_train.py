@@ -2,6 +2,7 @@
 
     python holdem_train.py --minutes 90
     python holdem_train.py --minutes 90 --abstraction dist
+    python holdem_train.py --minutes 60 --stack-bb 100     # a shallower game
 
 Needs data/holdem_pool.npz (run holdem_build_pool.py first). Trains with
 external sampling MCCFR for a time budget, checkpoints as it goes and can
@@ -18,15 +19,15 @@ import numpy as np
 
 from poker_cfr.holdem import abstraction
 from poker_cfr.holdem.agents import CFRAgent, EquityBot
-from poker_cfr.holdem.betting import BettingTree
+from poker_cfr.holdem.betting import BettingTree, STACK, BB
 from poker_cfr.holdem.cards import parse_many, preflop_class
 from poker_cfr.holdem.match import duplicate_match
 from poker_cfr.holdem.trainer import HoldemTrainer
 
 
 def save_bot(trainer, path, card_info):
-    np.savez_compressed(path, policy=trainer.policy().astype(np.float16),
-                        buckets=trainer.tree.buckets, iterations=trainer.iterations, **card_info)
+    np.savez_compressed(path, policy=trainer.policy().astype(np.float16), buckets=trainer.tree.buckets,
+                        stack=trainer.tree.stack, iterations=trainer.iterations, **card_info)
 
 
 def card_abstraction(pool, kind, k):
@@ -73,18 +74,20 @@ def main():
     ap.add_argument("--abstraction", choices=["equity", "dist"], default="equity",
                     help="equity: buckets by equity. dist: flop/turn buckets by equity histogram clusters "
                          "(needs data/holdem_hist.npz from holdem_build_hist.py)")
+    ap.add_argument("--stack-bb", type=int, default=STACK // BB, help="starting stacks in big blinds")
     ap.add_argument("--resume", action="store_true")
     args = ap.parse_args()
 
     pool = abstraction.load(args.pool)
     buckets, card_info = card_abstraction(pool, args.abstraction, args.buckets)
-    tree = BettingTree(buckets=args.buckets)
+    stack = args.stack_bb * BB
+    tree = BettingTree(buckets=args.buckets, stack=stack)
     print(tree.summary(), flush=True)
     print(f"deal pool: {len(pool['winner']):,} deals", flush=True)
 
     trainer = HoldemTrainer(tree, buckets, pool["winner"])
     Path("models").mkdir(exist_ok=True)
-    tag = "" if args.abstraction == "equity" else "_dist"
+    tag = ("" if args.abstraction == "equity" else "_dist") + ("" if stack == STACK else f"_{args.stack_bb}bb")
     ckpt, bot_path = f"models/holdem_ckpt{tag}.npz", f"models/holdem_bot{tag}.npz"
     if args.resume and Path(ckpt).exists():
         trainer.load(ckpt)
@@ -109,10 +112,10 @@ def main():
         elapsed = time.time() - start
         if time.time() - last_ckpt >= args.checkpoint_minutes * 60 or elapsed >= budget:
             last_ckpt = time.time()
-            trainer.save(ckpt, card_info["cuts"])
+            trainer.save(ckpt, card_info["cuts"], stack=stack)
             save_bot(trainer, bot_path, card_info)
             bot = CFRAgent.from_file(bot_path)
-            res = duplicate_match(bot, EquityBot(), args.eval_deals, seed=123)
+            res = duplicate_match(bot, EquityBot(), args.eval_deals, seed=123, stack=stack)
             writer.writerow([round(elapsed / 60, 1), trainer.iterations, int(rate), round(res.bb100, 1),
                              round(1.96 * res.stderr, 1)])
             log.flush()

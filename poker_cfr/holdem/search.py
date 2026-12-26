@@ -332,7 +332,7 @@ class SearchAgent(CFRAgent):
     def _path(self, state):
         """[(actor, node, abstract action, street, position)] for every action so far, or None."""
         from .engine import HandState
-        replay = HandState(state.hole[0], state.hole[1], state.full_board)
+        replay = HandState(state.hole[0], state.hole[1], state.full_board, state.stack)
         node, out, t = 0, [], self.tree
         for i, (actor, token, street) in enumerate(state.actions):
             if t.is_terminal[node] or t.player[node] != actor:
@@ -393,7 +393,8 @@ class SearchAgent(CFRAgent):
             # the blueprint says this line was impossible for one of us: no sensible range to solve with
             return CFRAgent.act(self, state, seat)
         spot = Spot(street=state.street, contrib=tuple(state.contrib), street_in=tuple(state.street_in),
-                    to_act=state.to_act, last_raise=state.last_raise, raises=state.raises, acted=state.acted)
+                    to_act=state.to_act, last_raise=state.last_raise, raises=state.raises, acted=state.acted,
+                    stack=state.stack)
         strat, acts = solver(spot, list(state.board), r)
         p = strat[:, me]
         k = int(self.rng.choice(len(acts), p=p / p.sum()))

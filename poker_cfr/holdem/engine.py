@@ -14,7 +14,8 @@ from .evaluator import eval7
 
 
 class HandState:
-    def __init__(self, hole0, hole1, board):
+    def __init__(self, hole0, hole1, board, stack=STACK):
+        self.stack = stack                   # each player's starting stack
         self.hole = (tuple(hole0), tuple(hole1))
         self.full_board = tuple(board)       # all five cards, revealed street by street
         self.street = 0
@@ -43,14 +44,14 @@ class HandState:
 
     def can_raise(self):
         me = self.to_act
-        return (self.contrib[1 - me] < STACK and STACK - self.contrib[me] > self.to_call())
+        return (self.contrib[1 - me] < self.stack and self.stack - self.contrib[me] > self.to_call())
 
     def raise_bounds(self):
         """(min, max) legal street total for a bet or raise, or None if raising isn't allowed."""
         if not self.can_raise():
             return None
         me, opp = self.to_act, 1 - self.to_act
-        max_to = self.street_in[me] + STACK - self.contrib[me]
+        max_to = self.street_in[me] + self.stack - self.contrib[me]
         min_to = min(self.street_in[opp] + max(self.last_raise, BB), max_to)
         return min_to, max_to
 
@@ -101,7 +102,7 @@ class HandState:
         if not closes:
             self.to_act = opp
             return self
-        if self.contrib[0] >= STACK or self.contrib[1] >= STACK or self.street == 3:
+        if self.contrib[0] >= self.stack or self.contrib[1] >= self.stack or self.street == 3:
             self.over = True
             if self.street < 3:
                 self.street = 3          # run the board out
@@ -128,9 +129,9 @@ class HandState:
         return c if s0 > s1 else (-c if s1 > s0 else 0)
 
 
-def play_hand(agent0, agent1, cards, on_action=None) -> HandState:
+def play_hand(agent0, agent1, cards, on_action=None, stack=STACK) -> HandState:
     """cards: 9 ints, seat 0 hole, seat 1 hole, then the board."""
-    state = HandState(cards[0:2], cards[2:4], cards[4:9])
+    state = HandState(cards[0:2], cards[2:4], cards[4:9], stack)
     agents = (agent0, agent1)
     for a in agents:
         a.new_hand()

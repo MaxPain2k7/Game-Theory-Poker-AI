@@ -130,7 +130,7 @@ class LBRAgent:
         """Follow the hand on the bot's tree and narrow its range with every bot move."""
         from .engine import HandState
         tree = self.bot.tree
-        replay = HandState(state.hole[0], state.hole[1], state.full_board)
+        replay = HandState(state.hole[0], state.hole[1], state.full_board, state.stack)
         for i, (actor, token, street) in enumerate(state.actions):
             if i < self.processed:
                 replay.apply(token)

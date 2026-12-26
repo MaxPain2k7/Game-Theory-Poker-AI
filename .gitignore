@@ -5,3 +5,6 @@ __pycache__/
 data/
 models/holdem_ckpt*.npz
 results/**/slumbot_errors.log
+chipzen.toml
+.env
+logs/

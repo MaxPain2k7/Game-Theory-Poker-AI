@@ -1,6 +1,7 @@
 """The abstract betting tree for heads up no-limit hold'em.
 
-Slumbot format: 20,000 chip stacks, blinds 50/100. Seat 0 is the small blind
+Blinds are always 50/100. Stacks default to Slumbot's 20,000 chips (200 big
+blinds), but a tree can be built for any depth. Seat 0 is the small blind
 (the button): it acts first preflop and last on every later street.
 
 The bot can't consider every bet size, so each node offers a few sizes as a
@@ -46,6 +47,7 @@ class Spot:
     raises: int = 0                  # bets plus raises on this street, the big blind doesn't count
     acted: int = 0                   # actions taken on this street
     history: str = ""                # abstract actions, streets separated by "/"
+    stack: int = STACK               # each player's starting stack
 
     @property
     def pot(self):
@@ -63,8 +65,8 @@ def legal_abstract_actions(s: Spot, sizes=DEFAULT_SIZES, max_raises=MAX_RAISES):
     if to_call > 0:
         acts.append((FOLD, 0.0, 0))
     acts.append((CALL, 0.0, 0))
-    remaining = STACK - s.contrib[me]
-    opp_allin = s.contrib[1 - me] >= STACK
+    remaining = s.stack - s.contrib[me]
+    opp_allin = s.contrib[1 - me] >= s.stack
     can_raise = remaining > to_call and not opp_allin and s.raises < max_raises[s.street]
     if not can_raise:
         return acts
@@ -92,7 +94,8 @@ def apply_action(s: Spot, kind: int, raise_to: int = 0, label: str | None = None
     contrib = list(s.contrib)
     hist = s.history + (label or "")
     if kind == FOLD:
-        return Spot(s.street, tuple(contrib), tuple(street_in), me, s.last_raise, s.raises, s.acted + 1, hist), ("fold", me)
+        return Spot(s.street, tuple(contrib), tuple(street_in), me, s.last_raise, s.raises, s.acted + 1, hist,
+                    s.stack), ("fold", me)
 
     if kind in (RAISE, ALLIN):
         add = raise_to - street_in[me]
@@ -100,12 +103,12 @@ def apply_action(s: Spot, kind: int, raise_to: int = 0, label: str | None = None
         street_in[me] = raise_to
         contrib[me] += add
         nxt = Spot(s.street, tuple(contrib), tuple(street_in), opp, max(by, s.last_raise),
-                   s.raises + 1, s.acted + 1, hist)
+                   s.raises + 1, s.acted + 1, hist, s.stack)
         return nxt, None
 
     # call or check
     to_call = s.to_call()
-    add = min(to_call, STACK - contrib[me])
+    add = min(to_call, s.stack - contrib[me])
     street_in[me] += add
     contrib[me] += add
     closes = True
@@ -115,12 +118,12 @@ def apply_action(s: Spot, kind: int, raise_to: int = 0, label: str | None = None
         closes = False      # first check of a postflop street
     if not closes:
         return Spot(s.street, tuple(contrib), tuple(street_in), opp, s.last_raise, s.raises,
-                    s.acted + 1, hist), None
-    if contrib[0] >= STACK or contrib[1] >= STACK or s.street == 3:
+                    s.acted + 1, hist, s.stack), None
+    if contrib[0] >= s.stack or contrib[1] >= s.stack or s.street == 3:
         return Spot(s.street, tuple(contrib), tuple(street_in), opp, s.last_raise, s.raises,
-                    s.acted + 1, hist), ("showdown",)
+                    s.acted + 1, hist, s.stack), ("showdown",)
     # next street: big blind (seat 1) acts first
-    return Spot(s.street + 1, tuple(contrib), (0, 0), 1, BB, 0, 0, hist + "/"), None
+    return Spot(s.street + 1, tuple(contrib), (0, 0), 1, BB, 0, 0, hist + "/", s.stack), None
 
 
 def action_label(kind, frac):
@@ -143,7 +146,8 @@ class BettingTree:
     row_base[node] + bucket is the row for that node in the regret tables.
     """
 
-    def __init__(self, sizes=DEFAULT_SIZES, max_raises=MAX_RAISES, buckets: int = 50):
+    def __init__(self, sizes=DEFAULT_SIZES, max_raises=MAX_RAISES, buckets: int = 50, stack: int = STACK):
+        self.stack = stack
         self.sizes = sizes
         self.max_raises = max_raises
         self.buckets = buckets
@@ -153,9 +157,9 @@ class BettingTree:
         child, kind, frac, raise_to = [], [], [], []
         term_kind, folder, c0, c1, histories = [], [], [], [], []
 
-        stack = [(Spot(), None, -1, -1)]
-        while stack:
-            spot, term, parent, slot = stack.pop()
+        todo = [(Spot(stack=stack), None, -1, -1)]
+        while todo:
+            spot, term, parent, slot = todo.pop()
             idx = len(is_terminal)
             if parent >= 0:
                 child[parent][slot] = idx
@@ -187,7 +191,7 @@ class BettingTree:
             for k in range(len(acts) - 1, -1, -1):
                 a = acts[k]
                 nxt, t = apply_action(spot, a[0], a[2], action_label(a[0], a[1]))
-                stack.append((nxt, t, idx, k))
+                todo.append((nxt, t, idx, k))
 
         self.is_terminal = np.array(is_terminal, np.bool_)
         self.player = np.array(player, np.int64)

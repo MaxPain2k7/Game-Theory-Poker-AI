@@ -139,7 +139,8 @@ class CFRAgent:
     @classmethod
     def from_file(cls, path, **kw):
         data = np.load(path)
-        tree = BettingTree(buckets=int(data["buckets"]))
+        stack = int(data["stack"]) if "stack" in data.files else STACK
+        tree = BettingTree(buckets=int(data["buckets"]), stack=stack)
         if "policy" in data.files:
             policy = data["policy"]
         else:
@@ -178,7 +179,7 @@ class CFRAgent:
         n = int(token[1:])
         allin_idx = np.nonzero(kinds == ALLIN)[0]
         me = state_before.to_act
-        stack_left = STACK - state_before.contrib[me]
+        stack_left = state_before.stack - state_before.contrib[me]
         committed = (n - state_before.street_in[me]) / max(stack_left, 1)
         # mapping a big but not all-in bet to all-in would end the abstract hand
         # while the real one carries on, so only near-shoves count as shoves
@@ -211,7 +212,7 @@ class CFRAgent:
     def _node_for(self, state):
         """Walk the abstract tree along the real history. Returns a node or None if off tree."""
         from .engine import HandState
-        replay = HandState(state.hole[0], state.hole[1], state.full_board)
+        replay = HandState(state.hole[0], state.hole[1], state.full_board, state.stack)
         node = 0
         t = self.tree
         for i, (actor, token, _) in enumerate(state.actions):

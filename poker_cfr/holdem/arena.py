@@ -1,0 +1,474 @@
+"""Playing heads up no-limit matches on an arena like Chipzen.
+
+Arena matches differ from the game the blueprints were trained on in three ways:
+
+  * Any blinds, any stacks and blinds that go up during the match. Every hand is
+    rescaled so the big blind is 100 chips, and the effective stack (the smaller
+    of the two) decides which blueprint plays: 25, 50, 100 or 200 big blinds.
+  * Elimination. The match goes on until one bot has every chip, so all-in
+    decisions against shove-heavy opponents maximise the chance of winning the
+    match (allin.MatchValue), not chips.
+  * Unknown opponents, some of which shove every hand. OpponentModel counts how
+    often this one shoves in each kind of spot.
+
+ArenaPlayer only works with plain values (dicts and lists in the arena's wire
+format), so it can be tested without a server. chipzen_bot.py wraps it in the
+Chipzen SDK's Bot class.
+
+Routing for each decision:
+  1. Under 10 big blinds before the flop, the small blind plays the push/fold
+     equilibrium (or the match-value answer against a shover).
+  2. Facing a shove, against a shover: call when calling wins the match more
+     often than folding. Against an opponent that shoves more than normal: call
+     when the equity against its estimated range beats the pot odds.
+  3. First move on the button against a shover: fold, shove or a small open, by match value.
+  4. After the flop against a calling station: no bluffs, big value bets.
+  5. Everything else: the blueprint for this depth, with search on the river.
+"""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from .allin import JAM_SHARE, MatchValue, OpponentModel, PreflopTable, describe, push_fold
+from .betting import BB
+from .cards import parse, preflop_class
+from .engine import HandState
+from .lbr import showdown_equity
+from .search import COMBOS, _equity_all, _river_all, valid_mask
+
+MODELS = Path(__file__).resolve().parents[2] / "models"
+DEPTHS = (25, 50, 100, 200)           # blueprint depths in big blinds
+PUSH_FOLD_BB = 10.0                   # at or below this the small blind only shoves or folds
+_MV_CACHE = {}                        # solved match values and push/fold ranges, shared by every match
+_PF_CACHE = {}
+
+
+def depth_for(stack_bb):
+    """The blueprint depth to use at this effective stack."""
+    for lo, d in ((35, 25), (70, 50), (140, 100)):
+        if stack_bb <= lo:
+            return d
+    return 200
+
+
+def blueprint_path(depth):
+    return MODELS / ("holdem_bot.npz" if depth == 200 else f"holdem_bot_{depth}bb.npz")
+
+
+@dataclass
+class Hand:
+    """What the player knows about the hand in progress, in the arena's own chips."""
+    number: int
+    dealer: int
+    hole: list
+    stacks: list          # both seats' stacks before the blinds
+    bb: int
+    sb: int
+
+
+class ArenaPlayer:
+    def __init__(self, agents: dict, table: PreflopTable, seed: int = 0, shover_defense: bool = True,
+                 match_value: bool = True):
+        """agents: {depth in big blinds: agent with new_hand() and act(state, seat)}.
+        shover_defense=False plays the blueprint everywhere (for comparisons)."""
+        self.agents = agents
+        self.table = table
+        self.rng = np.random.default_rng(seed)
+        self.defense = shover_defense
+        self.use_match_value = match_value
+        self.model = OpponentModel()          # finished hands
+        self.live = self.model                # plus the hand in progress, while deciding
+        self.me = 0
+        self.hand: Hand | None = None
+        self.config = {}
+        self.stats = {"blueprint": 0, "push_fold": 0, "match_value": 0, "exploit_call": 0, "station": 0, "fallback": 0}
+
+    # ---- match and hand events
+    def match_start(self, game_config: dict, your_seat: int):
+        self.config = dict(game_config or {})
+        self.me = int(your_seat)
+
+    def round_start(self, state: dict):
+        stacks = [int(s) for s in state.get("stacks", [])]
+        posted = [a - b for a, b in zip(stacks, state.get("post_blind_stacks", stacks))]
+        bb = max(posted) if posted and max(posted) > 0 else int(self.config.get("big_blind", BB))
+        sb = min(posted) if posted and min(posted) > 0 else int(self.config.get("small_blind", bb // 2))
+        self.hand = Hand(int(state.get("hand_number", 0)), int(state.get("dealer_seat", 0)),
+                         list(state.get("your_hole_cards", [])), stacks, bb, sb)
+        for a in self.agents.values():
+            a.new_hand()
+
+    def round_result(self, result: dict):
+        """Learn from the finished hand."""
+        if self.hand is None:
+            return
+        try:
+            replay = self._replay(result.get("action_history", []), board=[], hole=None)
+        except ValueError:
+            return
+        if replay is None:
+            return
+        state, pairs, eff = replay
+        opp_e = 1 - self._hero_engine_seat()
+        self.model.record_hand(describe(pairs, state.stack), opp_e)
+
+    # ---- the hand on the bot's own engine
+    def _hero_engine_seat(self):
+        return 0 if self.me == self.hand.dealer else 1
+
+    def _blinds(self, history):
+        sb = bb = 0
+        for e in history:
+            if e.get("action") == "post_small_blind":
+                sb = int(e.get("amount", 0))
+            elif e.get("action") == "post_big_blind":
+                bb = int(e.get("amount", 0))
+        return sb, bb
+
+    def _effective(self):
+        h = self.hand
+        opp = [s for i, s in enumerate(h.stacks) if i != self.me]
+        return min([h.stacks[self.me]] + opp) if opp else h.stacks[self.me]
+
+    def _replay(self, history, board, hole):
+        """Replay the hand so far on the engine, rescaled to a 100 chip big blind.
+
+        Returns (engine state, [(state before, token)], effective stack in arena chips),
+        or None if the hand can't be followed (for example a seat posted less than a
+        full blind)."""
+        h = self.hand
+        eff = self._effective()
+        scale = BB / h.bb
+        stack = int(round(eff * scale))
+        if stack <= BB:
+            return None
+        hero_e = self._hero_engine_seat()
+        mine = [parse(c) for c in (hole or h.hole)]
+        used = set(mine) | {parse(c) for c in board}
+        filler = [c for c in range(52) if c not in used]
+        other = filler[:2]
+        full_board = [parse(c) for c in board] + filler[2:2 + 5 - len(board)]
+        holes = (mine, other) if hero_e == 0 else (other, mine)
+        state = HandState(holes[0], holes[1], full_board, stack)
+        pairs = []
+        dealer = h.dealer
+        for e in history:
+            act = e.get("action")
+            if act in ("post_small_blind", "post_big_blind", "post_ante"):
+                continue
+            if state.over:
+                break
+            seat_e = 0 if int(e.get("seat", -1)) == dealer else 1
+            if seat_e != state.to_act:
+                return None
+            if act == "fold":
+                token = "f" if state.to_call() > 0 else "k"
+            elif act == "check":
+                token = "k" if state.to_call() == 0 else "c"
+            elif act == "call":
+                token = "c" if state.to_call() > 0 else "k"
+            elif act == "raise":
+                bounds = state.raise_bounds()
+                if bounds is None:
+                    token = "c" if state.to_call() > 0 else "k"
+                else:
+                    n = int(round(int(e.get("amount", 0)) * scale))
+                    token = f"b{min(max(n, bounds[0]), bounds[1])}"
+            else:
+                return None
+            before = _snapshot(state)
+            state.apply(token)
+            pairs.append((before, token))
+        return state, pairs, eff
+
+    # ---- deciding
+    def decide(self, s: dict):
+        """s: the turn state (phase, board, your_hole_cards, pot, your_stack, to_call,
+        min_raise, max_raise, action_history) plus valid_actions. Returns (action, amount)."""
+        valid = list(s.get("valid_actions", []))
+        try:
+            return self._decide(s, valid)
+        except Exception:                      # never lose a match to a bug: play it safe
+            self.stats["fallback"] += 1
+            return ("check", 0) if "check" in valid else ("fold", 0)
+
+    def _decide(self, s, valid):
+        h = self.hand
+        history = s.get("action_history", [])
+        sb, bb = self._blinds(history)
+        if bb > 0 and bb != h.bb:
+            h.bb, h.sb = bb, sb
+        board = list(s.get("board", []))
+        hole = list(s.get("your_hole_cards", h.hole))
+        replay = self._replay(history, board, hole)
+        eff = self._effective()
+        eff_bb = eff / h.bb
+        if replay is None:
+            return self._tiny_stack(s, valid, hole)
+        state, pairs, _ = replay
+        hero = self._hero_engine_seat()
+        if state.over or state.to_act != hero:
+            self.stats["fallback"] += 1
+            return self._safe(valid)
+        facing = describe(pairs + [(_snapshot(state), "k")], state.stack)[-1][3]
+        # what the opponent has done earlier in this hand counts too
+        self.live = copy.deepcopy(self.model)
+        self.live.record_hand(describe(pairs, state.stack), 1 - hero)
+        cls = preflop_class(*[parse(c) for c in hole])
+
+        if self.defense:
+            # 1. push/fold before the flop when short
+            if state.street == 0 and eff_bb <= PUSH_FOLD_BB and hero == 0 and not state.actions:
+                if self._shover_mode():
+                    return self._button_vs_shover(s, valid, state, cls)
+                self.stats["push_fold"] += 1
+                push, _ = self._push_fold(eff_bb)
+                return self._shove(s, valid) if self.rng.random() < push[cls] else self._fold(valid)
+            # 2. facing a shove, or any raise from a bot whose raises always end all-in
+            if facing == "jam" or (facing == "raise" and self.live.mode() == "maniac"):
+                spot = self._their_spot(pairs)
+                d = self._vs_shove(s, valid, state, hole, cls, spot, eff_bb, facing)
+                if d is not None:
+                    return d
+            # 3. first move on the button against a shover
+            if state.street == 0 and hero == 0 and not state.actions and self._shover_mode():
+                return self._button_vs_shover(s, valid, state, cls)
+
+        # 4. the blueprint
+        self.stats["blueprint"] += 1
+        agent = self.agents[self._depth(eff_bb)]
+        token = agent.act(state, hero)
+        if self.defense and state.street > 0 and self.live.mode() == "station":
+            token = self._vs_station(token, state, hole, s)
+        return self._to_wire(token, state, s, valid)
+
+    def _vs_station(self, token, state, hole, s):
+        """After the flop against a bot that calls everything: never bluff, bet big for value.
+
+        It calls with any hand, so its range is close to every hand, and a bet makes money
+        exactly when our equity against that range is over one half. The bigger the better
+        then, so strong hands bet the pot, very strong ones (or a pot already near the
+        stacks) go all-in."""
+        if state.to_call() > 0:
+            return token
+        e = self._equity_vs(hole, s.get("board", []), 1.0)
+        bounds = state.raise_bounds()
+        if e < 0.5 or bounds is None:
+            self.stats["station"] = self.stats.get("station", 0) + (token != "k")
+            return "k"
+        if e < 0.6:
+            return token
+        self.stats["station"] = self.stats.get("station", 0) + 1
+        left = state.stack - state.contrib[state.to_act]
+        if e >= 0.8 or state.pot >= left:
+            return f"b{bounds[1]}"
+        return f"b{min(max(state.pot, bounds[0]), bounds[1])}"
+
+    def _depth(self, eff_bb):
+        d = depth_for(eff_bb)
+        if d in self.agents:
+            return d
+        return min(self.agents, key=lambda k: abs(k - d))
+
+    def _shover_mode(self):
+        return self.use_match_value and self.live.is_shover()
+
+    def _their_spot(self, pairs):
+        """The kind of spot the opponent was in when it shoved."""
+        opp = 1 - self._hero_engine_seat()
+        for (seat, kind, street, facing, jam) in reversed(describe(pairs, pairs[0][0].stack if pairs else 0)):
+            if seat == opp and kind == "b":
+                if street > 0:
+                    return "post"
+                return {"none": "open", "limp": "vs_limp", "raise": "vs_raise", "jam": "vs_raise"}[facing]
+        return "open"
+
+    def _range_rate(self, spot, eff_bb):
+        """Estimated share of hands the opponent shoves with in this spot."""
+        if self._shover_mode():
+            return self.live.aggression(spot)
+        if spot == "open" and eff_bb <= PUSH_FOLD_BB:
+            # short stacks: start from the equilibrium push range instead of the deep-stack prior
+            push, _ = self._push_fold(eff_bb)
+            prior = float(push @ self.table.p)
+            x = self.live.spots["open"]
+            return (x["jam"] + prior * 5.0) / (x["n"] + 5.0)
+        return self.live.rate(spot)
+
+    def _equity_vs(self, hole, board, f):
+        cards = [parse(c) for c in hole]
+        if not board:
+            return self.table.equity(preflop_class(*cards), self.table.top(f))
+        b = [parse(c) for c in board]
+        bd = np.zeros(5, np.int64)
+        bd[:len(b)] = b
+        mask = valid_mask(b)
+        for c in cards:
+            mask &= (COMBOS[:, 0] != c) & (COMBOS[:, 1] != c)
+        if len(b) == 5:
+            strength = _river_all(COMBOS, mask, bd).astype(np.float64)
+        else:
+            strength = _equity_all(COMBOS, mask, bd, len(b), 200).astype(np.float64)
+        idx = np.nonzero(mask)[0]
+        keep = idx[np.argsort(-strength[idx], kind="stable")][:max(1, int(round(f * len(idx))))]
+        w = np.zeros(len(COMBOS))
+        w[keep] = 1.0
+        return float(showdown_equity(cards[0], cards[1], bd, len(b), COMBOS, w))
+
+    def _vs_shove(self, s, valid, state, hole, cls, spot, eff_bb, facing="jam"):
+        """Call or fold against a shove, or None to leave it to the blueprint.
+        Against a maniac's raise, continuing means shoving."""
+        f = self._range_rate(spot, eff_bb)
+        short = state.street == 0 and eff_bb <= PUSH_FOLD_BB
+        if self._shover_mode():
+            f = self.live.aggression(spot) if facing == "raise" else f
+            e = self._equity_vs(hole, s.get("board", []), f)
+            mv = self._match_value()
+            n0, invested, on_button = self._stack_terms(s)
+            fold_eq = 1.0 - self.live.continues_vs_shove() if facing == "raise" else 0.0
+            theirs = 2.0 * int(s.get("pot", 0)) / self.hand.bb - invested
+            go, fold = mv.all_in_or_fold(n0, invested, e, on_button, fold_equity=fold_eq, their_chips=theirs)
+            self.stats["match_value"] += 1
+            if go <= fold:
+                return self._fold(valid)
+            return self._shove(s, valid) if facing == "raise" else self._call(valid)
+        if facing != "jam":
+            return None
+        if short or self.live.shoves_more_than_normal(spot):
+            e = self._equity_vs(hole, s.get("board", []), f)
+            to_call = int(s.get("to_call", 0))
+            pot = int(s.get("pot", 0))
+            self.stats["exploit_call" if not short else "push_fold"] += 1
+            return self._call(valid) if e >= to_call / max(pot + to_call, 1) else self._fold(valid)
+        return None
+
+    def _button_vs_shover(self, s, valid, state, cls):
+        """First move on the button against a shover: fold, shove, or a small open that
+        steals the blinds whenever it folds."""
+        mv = self._match_value()
+        n0, _, _ = self._stack_terms(s)
+        self.stats["match_value"] += 1
+        choice = mv.button_choice(n0, cls)
+        if choice == "shove":
+            return self._shove(s, valid)
+        if choice == "open" and "raise" in valid:
+            lo = min(int(s.get("min_raise", 0)), int(s.get("max_raise", 0)))
+            return ("raise", int(min(max(round(2.5 * self.hand.bb), lo), int(s.get("max_raise", 0)))))
+        return self._fold(valid)
+
+    def _stack_terms(self, s):
+        """(our stack at the start of the hand, what we've put in, are we on the button), half big blinds."""
+        h = self.hand
+        start = h.stacks[self.me]
+        now = int(s.get("your_stack", start))
+        return 2.0 * start / h.bb, 2.0 * (start - now) / h.bb, self.me == h.dealer
+
+    def _match_value(self):
+        h = self.hand
+        total_bb = sum(h.stacks) / h.bb
+        m = self.live
+        r = lambda x: max(round(x * 10) / 10, 0.05)
+        f, c, g = r(m.aggression("open")), r(m.continues_vs_shove()), r(m.aggression("vs_raise"))
+        ff, fg = round(m.fold_share("open") * 4) / 4, round(m.fold_share("vs_raise") * 4) / 4
+        key = (int(round(total_bb * 2)), f, c, g, ff, fg)
+        if key not in _MV_CACHE:
+            near = [k for k in _MV_CACHE if k[0] == key[0]]
+            start = None
+            if near:
+                best = min(near, key=lambda k: sum(abs(a - b) for a, b in zip(k[1:], key[1:])))
+                start = (_MV_CACHE[best].v_sb, _MV_CACHE[best].v_bb)
+            _MV_CACHE[key] = MatchValue(self.table, total_bb, f, c, g=g, fold_f=ff, fold_g=fg, start=start)
+        return _MV_CACHE[key]
+
+    def _push_fold(self, eff_bb):
+        key = round(max(eff_bb, 1.0) * 2) / 2
+        if key not in _PF_CACHE:
+            _PF_CACHE[key] = push_fold(self.table, key, iters=1500)
+        return _PF_CACHE[key]
+
+    def _tiny_stack(self, s, valid, hole):
+        """Under one big blind effective: get it in with anything better than average."""
+        cls = preflop_class(*[parse(c) for c in hole])
+        if self.table.vs_random[cls] >= 0.5 or int(s.get("to_call", 0)) == 0:
+            return self._shove(s, valid) if "raise" in valid else self._call(valid)
+        return self._call(valid) if self.table.vs_random[cls] >= 0.4 else self._fold(valid)
+
+    # ---- actions in the arena's format
+    def _to_wire(self, token, state, s, valid):
+        if token == "f":
+            return self._fold(valid)
+        if token in ("k", "c"):
+            return self._call(valid)
+        n = int(token[1:])
+        bounds = state.raise_bounds()
+        if "raise" not in valid:
+            return self._call(valid)
+        if bounds is not None and n >= bounds[1]:
+            return self._shove(s, valid)
+        amount = int(round(n * self.hand.bb / BB))
+        lo = min(int(s.get("min_raise", 0)), int(s.get("max_raise", 0)))
+        hi = int(s.get("max_raise", 0))
+        return ("raise", int(min(max(amount, lo), hi)))
+
+    @staticmethod
+    def _safe(valid):
+        return ("check", 0) if "check" in valid else ("fold", 0) if "fold" in valid else ("call", 0)
+
+    @staticmethod
+    def _fold(valid):
+        return ("check", 0) if "check" in valid else ("fold", 0)
+
+    @staticmethod
+    def _call(valid):
+        if "call" in valid:
+            return ("call", 0)
+        return ("check", 0) if "check" in valid else ("fold", 0)
+
+    @staticmethod
+    def _shove(s, valid):
+        if "raise" in valid:
+            return ("raise", int(s.get("max_raise", 0)))
+        return ArenaPlayer._call(valid)
+
+
+def _snapshot(state):
+    """A copy of the engine state, cheap enough to keep one per action."""
+    c = HandState.__new__(HandState)
+    c.__dict__.update(state.__dict__)
+    c.contrib = list(state.contrib)
+    c.street_in = list(state.street_in)
+    c.actions = list(state.actions)
+    return c
+
+
+_LOADED = {}
+
+
+def load_agents(depths=DEPTHS, search=True, seed=0):
+    """Blueprints that exist on disk, keyed by depth. Files are read once; every call
+    returns new agents that share the read-only strategy arrays."""
+    import copy
+    from .agents import CFRAgent
+    from .search import SearchAgent
+    cls = SearchAgent if search else CFRAgent
+    out = {}
+    for d in depths:
+        p = blueprint_path(d)
+        if not p.exists():
+            continue
+        key = (str(p), cls)
+        if key not in _LOADED:
+            _LOADED[key] = cls.from_file(p)
+        a = copy.copy(_LOADED[key])
+        a.rng = np.random.default_rng(seed + d)
+        a.fallbacks = a.decisions = 0
+        a.new_hand()
+        out[d] = a
+    if not out:
+        raise FileNotFoundError(f"no blueprints found in {MODELS}")
+    return out

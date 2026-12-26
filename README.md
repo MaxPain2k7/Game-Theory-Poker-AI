@@ -24,6 +24,7 @@ You can also play the bot in a browser: open `docs/index.html`, or turn on GitHu
 | No-limit hold'em bot vs a straightforward equity-based player | +74 bb/100 over 100,000 duplicate hands (95% CI +59 to +89) |
 | Real-time river search vs the plain bot | +45 bb/100 over 12,000 paired hands (95% CI +24 to +66) |
 | No-limit hold'em bot vs Slumbot | -1.8 bb/100 over 18,000 hands (95% CI -24.6 to +21.1) |
+| Arena bot vs an always-all-in bot | wins 67.5% of elimination matches (best possible 68.9%), the plain blueprint 47.2% |
 | Exploitability lower bound (Local Best Response) | 1,209 mbb/hand over 32,000 hands, Slumbot 2016 measured 4,020 the same way |
 
 ## 1. Solving
@@ -284,10 +285,58 @@ So the bot is exploitable for at least 1.2 big blinds per hand. For scale:
 
 Being less exploitable than Slumbot 2016 by this measure doesn't mean the bot is stronger: it only broke even with today's Slumbot above, and LBR only looks for one kind of leak. Since it never bets before the turn, preflop and flop leaks don't show up here at all. A real best response would win more than 1,209, maybe a lot more. Two other caveats: this measures the blueprint without search, and LBR sees the bot's range through the bot's own buckets, so it can't exploit what the buckets hide.
 
+### Playing in an arena: any stack depth and bots that always shove
+
+[Chipzen](https://chipzen.ai) runs rated heads up matches between bots from different builders. Three things there break the Slumbot setup. Stacks and blinds can be anything, with blinds that can go up during a match. A match is elimination, played until one bot has every chip. And the field is full of simple bots, a lot of them built to shove every hand. `chipzen_bot.py` connects the bot to it and `poker_cfr/holdem/arena.py` holds the logic.
+
+**Any depth.** Every hand is rescaled so the big blind is 100 chips. The effective stack (the smaller of the two) picks one of four blueprints, trained at 25, 50, 100 and 200 big blinds (`holdem_train.py --stack-bb`). Training for the real depth pays: with 100 big blind stacks the 100bb blueprint beats the 200bb one by +11.1 bb/100 (95% CI +5.2 to +17.0, 100,000 duplicate hands). With 50 big blind stacks it wins by +17.8 (+11.3 to +24.3). That's with an hour of training against the 200bb one's 90 minutes. Under 10 big blinds the small blind plays the push/fold equilibrium, solved by fictitious play over a 169 x 169 table of preflop all-in equities. At 10 big blinds it shoves 58% of hands and the big blind calls 37%, the published numbers.
+
+**Win the match, not chips.** Against a bot that shoves every hand, calling with anything that is ahead of a random hand wins chips on average, but each of those calls puts the whole match on a coin flip. `allin.MatchValue` instead solves for the chance of winning the match from every stack size. It models the opponent with a few numbers: the share of hands it shoves on the button (its best ones), the share it shoves over our open, the share it calls our shoves with and how often it folds the rest. On our button the choices are fold, shove, or open small and then call or fold a shove. In the big blind the choice is call or fold. Policy iteration finds the best choice for every stack and hand: fix a policy, get its exact match-win chances from one linear solve, improve, repeat. A per-hand discount of 0.99999 breaks ties between policies that all win almost surely. It also prefers the quicker win, which happens to be the arena's tiebreak. Every all-in decision against such an opponent then compares the chance of winning the match after getting the chips in with the chance after folding.
+
+From 100 big blinds each against an always-all-in bot, that means calling only with 88 or better, where maximizing chips would call with half of all hands. The best anyone can do against that bot:
+
+| starting stacks | best possible match win rate against always all-in |
+|---|---|
+| 25 big blinds | 58.9% |
+| 50 big blinds | 63.1% |
+| 100 big blinds | 68.9% |
+| 200 big blinds | 75.9% |
+
+No strategy wins every match against a shove bot. Every match the best strategy loses comes down to one all-in it was ahead in and still lost. Against a bot that shoves 30% and folds the rest, opening small to steal its folds raises the ceiling to about 88%.
+
+**Know who you're playing.** `allin.OpponentModel` counts what the opponent does in each kind of spot (first move on the button, facing a raise, after the flop, facing a shove), starting from a prior of normal play. It updates during the hand as well. Three types get special treatment:
+- **jam:** shoves almost half its hands before the flop, or plays push/fold and shoves a fair share. Every all-in decision and every first move on the button goes through the match value.
+- **maniac:** re-raises most of the time and almost never folds, like a bot that raises the pot every time. Its raises end all-in anyway, so facing one means shove or fold. It is usually spotted within two hands.
+- **station:** almost never folds or raises. After the flop the bot stops bluffing it and bets big for value: pot with more than 60% equity against any hand, all-in with more than 80%.
+
+Against a normal opponent (the plain blueprint, over 3,004 decisions in 10 matches) it never switched modes.
+
+400 elimination matches against each opponent, 100 big blinds each to start, seats swapped every match (`arena_eval.py`, `results/arena_eval.md`):
+
+| opponent | arena bot wins | 95% interval | plain blueprint wins |
+|---|---|---|---|
+| always all-in | **67.5%** | +/- 4.6% | 47.2% |
+| raises the pot every time, never folds | **63.5%** | +/- 4.7% | 21.8% |
+| shoves its best 30%, folds the rest | **69.5%** | +/- 4.5% | 59.8% |
+| shoves its best 60%, folds the rest | **61.0%** | +/- 4.8% | 50.0% |
+| calling station | **88.0%** | +/- 3.2% | 86.2% |
+| random moves and sizes | **64.2%** | +/- 4.7% | 47.0% |
+| the plain blueprint bot | **52.2%** | +/- 4.9% | (itself) |
+
+Without the defense the blueprint loses to every shover. Against the pot raiser it wins only 22%. Against always all-in the arena bot is within a point of the 68.9% ceiling. With blinds doubling every 25 hands (`results/arena_eval_escalating.md`) the gap gets bigger: 64.8% against always all-in where the plain bot wins 33.5%. Against the 60% shover it's 59.5% to 29.2%.
+
+Playing it on Chipzen:
+
+```bash
+pip install -e ".[arena]"
+chipzen run-external chipzen_bot.py      # bot id and token go in chipzen.toml, which git ignores
+```
+
 ### Limitations
 
 - The exploitability number above is only a lower bound and only covers turn and river leaks.
 - Equity buckets throw information away. Two hands with the same equity, one a made hand and one a draw, share a bucket. The histogram version above is meant to fix that but didn't measurably help at this size.
+- The match value model assumes blinds stay where they are. When they go up during a match, waiting for a big hand costs more than it thinks.
 - The abstraction is imperfect recall: on the turn the bot doesn't remember which flop bucket it was in. That saves a lot of memory and is standard practice, but it means CFR's convergence guarantees no longer strictly apply.
 
 ## Play it
@@ -323,7 +372,11 @@ python holdem_search_eval.py --opponent blueprint         # what river search ad
 python holdem_search_eval.py --mode turn --deals 750 --seed 101   # what turn search adds, one 3,000 hand chunk
 python holdem_slumbot.py --hands 5000 --resume            # play Slumbot, needs internet
 python holdem_lbr.py --blocks 8 --seed 1                  # Local Best Response, about 13 minutes per block
-pytest -q                                                 # 68 tests
+python holdem_train.py --minutes 60 --stack-bb 100        # blueprints for shallower stacks: 100, 50 and 25
+python holdem_build_preflop.py                            # preflop all-in equity table, about a minute
+python arena_eval.py --matches 400                        # elimination matches against arena-style bots
+chipzen run-external chipzen_bot.py                       # play on Chipzen (bot id and token in chipzen.toml)
+pytest -q                                                 # 81 tests
 ```
 
 Pretrained strategies for all four games are in `strategies/`. Leduc-13 reaches 9.5e-05 exploitability after 2,000 CFR+ iterations (20 seconds). Tests run on every push through GitHub Actions.
@@ -353,12 +406,17 @@ poker_cfr/
     search.py        real-time river search: ranges, exact-size subgame, vector CFR+
     turn_search.py   real-time turn search with sampled river cards, numba
     lbr.py           Local Best Response, a lower bound on exploitability
+    allin.py         preflop equity table, push/fold equilibrium, match value against shovers, opponent model
+    arena.py         plays arena matches: any blinds and stacks, picks a blueprint by depth, shove defense
+    arena_sim.py     local dealer that speaks Chipzen's protocol, plus arena-style opponents
 train.py  evaluate.py  play.py  benchmark.py  benchmark_sampling.py  exploit_demo.py  modeling_demo.py  build_web.py
-holdem_build_pool.py  holdem_build_hist.py  holdem_train.py  holdem_eval.py  holdem_search_eval.py  holdem_play.py  holdem_slumbot.py  holdem_lbr.py
+holdem_build_pool.py  holdem_build_hist.py  holdem_train.py  holdem_eval.py  holdem_search_eval.py  holdem_play.py  holdem_slumbot.py  holdem_lbr.py  holdem_build_preflop.py  arena_eval.py  chipzen_bot.py
 models/holdem_bot.npz        the trained hold'em strategy (equity buckets, default)
 models/holdem_bot_dist.npz   the histogram-bucket version
+models/holdem_bot_{100,50,25}bb.npz   blueprints for shallower stacks
+models/preflop_equity.npz    169 x 169 preflop all-in equities
 docs/                browser game (GitHub Pages ready)
-tests/               68 tests, checked against independent known values
+tests/               81 tests, checked against independent known values
 ```
 
 ## What's next
@@ -368,7 +426,8 @@ tests/               68 tests, checked against independent known values
 - **Sharper histogram buckets**: exact river strength per runout and 100+ buckets, then rerun the head to head.
 - **Make turn search pay off**: the same river menu inside the turn solve as in the river search, then safe re-solving so the turn plan and the river play agree.
 - **Safe re-solving**: Libratus' gadget so search can never make the bot more exploitable than the blueprint.
-- **Online adaptation**, updating the opponent model hand by hand during a session instead of in one batch.
+- **A Chipzen season record**, to see how the bot does against a real field rather than the bots in `arena_sim.py`.
+- **A broader opponent model**: the arena bot only adapts to shovers and maniacs, and plays the blueprint against everyone else, even opponents that fold far too much or never bluff.
 
 ## References
 

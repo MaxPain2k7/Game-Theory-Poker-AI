@@ -165,6 +165,7 @@ class ArenaPlayer:
                 break
             seat_e = 0 if int(e.get("seat", -1)) == dealer else 1
             if seat_e != state.to_act:
+                self.stats["desync"] = self.stats.get("desync", 0) + 1
                 return None
             if act == "fold":
                 token = "f" if state.to_call() > 0 else "k"
@@ -180,6 +181,7 @@ class ArenaPlayer:
                     n = int(round(int(e.get("amount", 0)) * scale))
                     token = f"b{min(max(n, bounds[0]), bounds[1])}"
             else:
+                self.stats["desync"] = self.stats.get("desync", 0) + 1
                 return None
             before = _snapshot(state)
             state.apply(token)
@@ -195,6 +197,7 @@ class ArenaPlayer:
             return self._decide(s, valid)
         except Exception:                      # never lose a match to a bug: play it safe
             self.stats["fallback"] += 1
+            self.stats["error"] = self.stats.get("error", 0) + 1
             return ("check", 0) if "check" in valid else ("fold", 0)
 
     def _decide(self, s, valid):
@@ -209,11 +212,13 @@ class ArenaPlayer:
         eff = self._effective()
         eff_bb = eff / h.bb
         if replay is None:
+            self.stats["tiny"] = self.stats.get("tiny", 0) + 1
             return self._tiny_stack(s, valid, hole)
         state, pairs, _ = replay
         hero = self._hero_engine_seat()
         if state.over or state.to_act != hero:
             self.stats["fallback"] += 1
+            self.stats["desync"] = self.stats.get("desync", 0) + 1
             return self._safe(valid)
         facing = describe(pairs + [(_snapshot(state), "k")], state.stack)[-1][3]
         # what the opponent has done earlier in this hand counts too
@@ -245,7 +250,24 @@ class ArenaPlayer:
         token = agent.act(state, hero)
         if self.defense and state.street > 0 and self.live.mode() == "station":
             token = self._vs_station(token, state, hole, s)
+        if self.defense and token == "f" and facing == "raise" and state.street > 0:
+            token = self._bluff_catch(token, state, hole, s)
         return self._to_wire(token, state, s, valid)
+
+    def _bluff_catch(self, token, state, hole, s):
+        """Against an opponent that bets most of the time after the flop, its betting range is
+        wide, so a fold the blueprint makes against a balanced range gives it free bluffs. Call
+        instead when the equity against its estimated range beats the pot odds."""
+        m = self.live
+        x = m.spots["post"]
+        if x["n"] < 10 or m.raise_rate("post") < 0.45:
+            return token
+        e = self._equity_vs(hole, s.get("board", []), m.raise_rate("post"))
+        odds = state.to_call() / (state.pot + state.to_call())
+        if e >= odds + 0.03:
+            self.stats["bluff_catch"] = self.stats.get("bluff_catch", 0) + 1
+            return "c"
+        return token
 
     def _vs_station(self, token, state, hole, s):
         """After the flop against a bot that calls everything: never bluff, bet big for value.
@@ -281,7 +303,7 @@ class ArenaPlayer:
     def _their_spot(self, pairs):
         """The kind of spot the opponent was in when it shoved."""
         opp = 1 - self._hero_engine_seat()
-        for (seat, kind, street, facing, jam) in reversed(describe(pairs, pairs[0][0].stack if pairs else 0)):
+        for (seat, kind, street, facing, jam, _) in reversed(describe(pairs, pairs[0][0].stack if pairs else 0)):
             if seat == opp and kind == "b":
                 if street > 0:
                     return "post"
@@ -326,13 +348,15 @@ class ArenaPlayer:
         f = self._range_rate(spot, eff_bb)
         short = state.street == 0 and eff_bb <= PUSH_FOLD_BB
         if facing == "raise" and self._escalate():
-            return self._escalate_move(s, valid, state, hole)
+            d = self._escalate_move(s, valid, state, hole)
+            if d is not None:
+                return d
         if self._shover_mode():
             f = self.live.aggression(spot) if facing == "raise" else f
             e = self._equity_vs(hole, s.get("board", []), f)
             mv = self._match_value()
             n0, invested, on_button = self._stack_terms(s)
-            fold_eq = 1.0 - self.live.continues_vs_shove() if facing == "raise" else 0.0
+            fold_eq = 1.0 - self._calls_vs_shove(state.pot / BB) if facing == "raise" else 0.0
             theirs = 2.0 * int(s.get("pot", 0)) / self.hand.bb - invested
             go, fold = mv.all_in_or_fold(n0, invested, e, on_button, fold_equity=fold_eq, their_chips=theirs)
             self.stats["match_value"] += 1
@@ -349,6 +373,22 @@ class ArenaPlayer:
             return self._call(valid) if e >= to_call / max(pot + to_call, 1) else self._fold(valid)
         return None
 
+    def _calls_vs_shove(self, pot_bb):
+        """How often it calls a shove in a pot this size, for the decision at hand.
+
+        Against a maniac the bot often has no data on this, and the average of the prior
+        says wait for a big hand, so it would fold forever and never find out that the
+        maniac folds to shoves. So it draws the rate from what it knows (Thompson sampling):
+        while it knows little, some draws are low and it shoves to find out; as evidence
+        comes in, the draws settle on the real rate."""
+        m = self.live
+        if m.mode() != "maniac":
+            return m.continues_vs_shove(pot_bb)
+        from .allin import POT_PRIORS, pot_bucket
+        k, n = m.vs_jam_pot[pot_bucket(pot_bb)]
+        mean, w = POT_PRIORS[pot_bucket(pot_bb)]
+        return float(self.rng.beta(k + mean * w, n - k + (1 - mean) * w))
+
     def _escalate(self):
         """Is this a bot that re-raises nearly every raise but folds to shoves? Then the best
         play is to keep raising big until the pot is fat, then shove into its fold."""
@@ -360,8 +400,13 @@ class ArenaPlayer:
         """Raise to three times its bet while that commits under 40% of the stack, else shove.
         Its shove-calling range is its best hands, so with a share c of calls over 25% only
         hands with a fair chance against that range play."""
-        c = self.live.continues_vs_shove()
-        if c > 0.25 and self._equity_vs(hole, s.get("board", []), c) < 0.35:
+        # the shove at the end of an escalation lands in a big pot, so what counts is whether it
+        # folds big pots. Until it has, only hands that are happy to be called escalate.
+        c = self.live.continues_vs_shove(40.0)
+        if c > 0.4:
+            if self._equity_vs(hole, s.get("board", []), c) < 0.5:
+                return None
+        elif c > 0.25 and self._equity_vs(hole, s.get("board", []), c) < 0.35:
             return self._fold(valid)
         self.stats["escalate"] = self.stats.get("escalate", 0) + 1
         bounds = state.raise_bounds()
@@ -378,7 +423,18 @@ class ArenaPlayer:
         """First move on the button against a shover: fold, shove, or a small open that
         steals the blinds whenever it folds."""
         if self._escalate():
-            return self._escalate_move(s, valid, state, [c for c in s.get("your_hole_cards", [])])
+            d = self._escalate_move(s, valid, state, [c for c in s.get("your_hole_cards", [])])
+            if d is not None:
+                return d
+        if self.live.mode() == "maniac":
+            # first in against a maniac: shove when the chance of a fold makes it worth it
+            c = self._calls_vs_shove(state.pot / BB)
+            e = self.table.equity(cls, self.table.top(max(c, 0.05)))
+            mv = self._match_value()
+            n0, invested, on_button = self._stack_terms(s)
+            go, fold = mv.all_in_or_fold(n0, invested, e, on_button, fold_equity=1 - c)
+            self.stats["match_value"] += 1
+            return self._shove(s, valid) if go > fold else self._fold(valid)
         mv = self._match_value()
         n0, _, _ = self._stack_terms(s)
         self.stats["match_value"] += 1

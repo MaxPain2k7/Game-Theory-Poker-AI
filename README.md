@@ -25,7 +25,7 @@ You can also play the bot in a browser: open `docs/index.html`, or turn on GitHu
 | Real-time river search vs the plain bot | +45 bb/100 over 12,000 paired hands (95% CI +24 to +66) |
 | No-limit hold'em bot vs Slumbot | -1.8 bb/100 over 18,000 hands (95% CI -24.6 to +21.1) |
 | Arena bot vs an always-all-in bot | wins 67.5% of elimination matches (best possible 68.9%), the plain blueprint 47.2% |
-| Red team: 5 targeted attacks and 60 random attackers | none beats the arena bot after fixing the two holes they found (21% and 11% before) |
+| Red team: 9 targeted attacks, a fuzzer and 60 random attackers | none beats the arena bot after fixing the five holes they found (worst was 11% before) |
 | Exploitability lower bound (Local Best Response) | 1,209 mbb/hand over 32,000 hands, Slumbot 2016 measured 4,020 the same way |
 
 ## 1. Solving
@@ -317,14 +317,14 @@ Against a normal opponent (the plain blueprint, over 3,004 decisions in 10 match
 | opponent | arena bot wins | 95% interval | plain blueprint wins |
 |---|---|---|---|
 | always all-in | **67.5%** | +/- 4.6% | 47.2% |
-| raises the pot every time, never folds | **59.0%** | +/- 4.8% | 21.2% |
-| shoves its best 30%, folds the rest | **68.8%** | +/- 4.5% | 59.5% |
-| shoves its best 60%, folds the rest | **61.3%** | +/- 4.8% | 50.2% |
-| calling station | **88.5%** | +/- 3.1% | 86.8% |
-| random moves and sizes | **64.2%** | +/- 4.7% | 48.8% |
-| the plain blueprint bot | **55.5%** | +/- 4.9% | (itself) |
+| raises the pot every time, never folds | **59.2%** | +/- 4.8% | 20.5% |
+| shoves its best 30%, folds the rest | **69.5%** | +/- 4.5% | 61.5% |
+| shoves its best 60%, folds the rest | **61.5%** | +/- 4.8% | 50.0% |
+| calling station | **89.2%** | +/- 3.0% | 86.5% |
+| random moves and sizes | **62.3%** | +/- 4.8% | 50.5% |
+| the plain blueprint bot | **56.2%** | +/- 4.9% | (itself) |
 
-Without the defense the blueprint loses to every shover. Against the pot raiser it wins only 21%. Against always all-in the arena bot is within a point of the 68.9% ceiling. With blinds doubling every 25 hands (`results/arena_eval_escalating.md`) the gap gets bigger: 64.8% against always all-in where the plain bot wins 33.5%. Against the 60% shover it's 59.8% to 30.0%.
+Without the defense the blueprint loses to every shover. Against the pot raiser it wins only 20.5%. Against always all-in the arena bot is within a point of the 68.9% ceiling. With blinds doubling every 25 hands (`results/arena_eval_escalating.md`) the gap gets bigger: 64.8% against always all-in where the plain bot wins 33.5%. Against the 60% shover it's 59.8% to 28.7%.
 
 ### Red team: attacking it with its own code
 
@@ -350,11 +350,41 @@ The first round found two real holes:
 
 Both holes were the same mistake. The bot took "never folds to a raise" as "calls shoves", So against a bot that re-raised everything it treated every raise as shove or fold, assumed its shoves would get called and folded nearly everything to a stream of cheap min-raises. The fix judges shove-calling only from what the opponent did when it was actually shoved on. Against one that folds to shoves it escalates: raise to three times its bet until the pot is fat, then shove into the fold.
 
-The search turned up a third, smaller one. A few attackers that baited with a couple of shoves and then min-raised a lot got misfiled as push/fold bots or maniacs. Against them the bot did slightly better with its defense switched off. Push/fold mode now needs a bot that never makes a small raise preflop, and maniac mode needs three re-raises instead of two.
+The search turned up a third, smaller one. A few attackers that baited with a couple of shoves and then min-raised a lot got misfiled as push/fold bots or maniacs. Against them the bot did slightly better with its defense switched off. Push/fold mode now needs a bot that never makes a small raise preflop. Maniac mode needs three re-raises instead of two.
 
-After the fixes, a fresh search with a new seed (60 attackers, `results/redteam.md`): the bot won 62.6% of all screening matches. Eight attackers won their 40-match screen, but none of the best five replayed above 45.7% over 300 matches. Every attack that once beat the bot is in `tests/test_redteam.py`.
+**Round two: what a smarter attacker would build.** Rule-based attackers are easy to beat, so the second round asked what someone skilled would actually aim at the bot:
 
-This doesn't make it unbeatable. The attackers are rule-based and the strongest real opponent here, the plain blueprint, still only loses 55.5% of matches to it. A bot that learns during the match, or a stronger equilibrium bot, is a different test.
+- **a fuzzer:** random legal moves with the bet sizes most likely to throw off a rescaled replay of the hand (min raise plus one, all-in minus a chip, odd amounts), across odd blinds like 1/3 and 7/15, uneven stacks and blinds that jump mid-match. If the replay ever fell out of sync, the bot would drop to crude fallback rules, which an attacker could trigger every hand.
+- **a learning exploiter:** counts how often the bot folds to each kind of bet (street and size) during the match and bluffs wherever the fold rate beats break-even.
+- **an escalation trap:** plays like a maniac, folds to shoves while pots are small so the bot learns that shoving wins, then calls once the bot has inflated a big pot.
+- **a rational maniac:** min-raises everything and calls every shove the pot odds justify.
+
+The fuzzer found nothing. Over 150 matches it caused zero replay desyncs, zero crashes and zero fallbacks at real stack depths. The others found three holes:
+
+- **Folding forever.** Against a maniac the bot didn't know yet whether it calls shoves, so it assumed 50/50, which says wait for a big hand. It folded 23 hands in a row to min-raises and never shoved, so it never found out the trap would have folded. Now it draws the call rate from what it knows (Thompson sampling): while it knows little, some draws are low, so it tests with a shove. The draws settle as evidence comes in.
+- **One call rate for every pot.** Folding to shoves in small pots said nothing about big ones, but the bot used one number for both and inflated big pots with junk. Shove calls are now counted separately for small, medium and big pots, with priors that assume a sensible bot calls more as the pot grows. Junk only escalates once the opponent has been seen folding big pots.
+- **Folding too much to small bets.** The learning exploiter found the blueprint folds 37-41% to half-pot bets, against a break-even of 33%. A bluff catcher now covers it: against an opponent that bets more than 45% of its chances after the flop, a blueprint fold becomes a call when the equity against that wide range beats the pot odds.
+
+One idea didn't work. Letting the bot call a maniac's raises instead of only shoving or folding sounded right, since calling a min-raise is cheap, but the called pots kept growing. Wins against the min-raise war dropped from 80% to 70%, so it was reverted.
+
+Final red team, fresh search seed, all attacks against the finished bot (`results/redteam.md`):
+
+| attack | attacker wins | 95% interval |
+|---|---|---|
+| bait and switch | 24.7% | +/- 4.9% |
+| fake maniac | 21.3% | +/- 4.6% |
+| fake station | 14.7% | +/- 4.0% |
+| min-raise war | 18.7% | +/- 4.4% |
+| learning exploiter | 43.3% | +/- 5.6% |
+| escalation trap | 41.7% | +/- 5.6% |
+| rational maniac | 44.3% | +/- 5.6% |
+| fuzzer | 31.7% | +/- 5.3% |
+| Local Best Response (60 matches) | 31.7% | +/- 11.8% |
+| best of 60 random attackers, replayed | 45.0% | +/- 5.6% |
+
+None of them beats it. The closest are the learning exploiter and the rational maniac, which play close to sensibly. Against them the bot's edge is real but small. Every attack that once beat the bot is in `tests/test_redteam.py`.
+
+This doesn't make it unbeatable. The strongest opponent here is still the plain blueprint, which loses only 56% of matches to it. A stronger equilibrium bot, or a learning bot smarter than this one, is a different test.
 
 Playing it on Chipzen:
 
@@ -408,7 +438,7 @@ python holdem_build_preflop.py                            # preflop all-in equit
 python arena_eval.py --matches 400                        # elimination matches against arena-style bots
 python arena_redteam.py                                   # attack the arena bot, about 20 minutes
 chipzen run-external chipzen_bot.py                       # play on Chipzen (bot id and token in chipzen.toml)
-pytest -q                                                 # 86 tests
+pytest -q                                                 # 88 tests
 ```
 
 Pretrained strategies for all four games are in `strategies/`. Leduc-13 reaches 9.5e-05 exploitability after 2,000 CFR+ iterations (20 seconds). Tests run on every push through GitHub Actions.
@@ -449,7 +479,7 @@ models/holdem_bot_dist.npz   the histogram-bucket version
 models/holdem_bot_{100,50,25}bb.npz   blueprints for shallower stacks
 models/preflop_equity.npz    169 x 169 preflop all-in equities
 docs/                browser game (GitHub Pages ready)
-tests/               86 tests, checked against independent known values
+tests/               88 tests, checked against independent known values
 ```
 
 ## What's next

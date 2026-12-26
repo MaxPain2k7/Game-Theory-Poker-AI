@@ -15,6 +15,11 @@ Each one goes after something specific in arena.py and allin.py:
     of its betting tree, where it falls back to a simple pot odds rule.
   * ArenaLBR: Local Best Response, using the bot's own 100bb blueprint to track
     its range. It is what an attacker with the code would run.
+  * FoldExploiter: learns during the match how often the bot folds to each kind
+    of bet and bluffs wherever that beats the break-even fold rate.
+  * EscalationTrap: plays like a maniac that folds to shoves while pots are
+    small, so the bot starts inflating pots with any hand, then calls in big ones.
+  * Fuzzer: legal moves with the amounts most likely to break a rescaled replay.
 
 Attacker is a parametrized family that covers all of these and more, for an
 automatic search over attackers (arena_redteam.py).
@@ -177,6 +182,13 @@ def named_attackers(table):
             post_call_margin=0.25, post_vs_jam_eq=0.75, name="fake station")),
         "min_raise_war": ("min-raises whenever it can", lambda: Attacker(
             table, min_raises=True, vs_shove_call=0.1, post_vs_jam_eq=0.7, name="min-raise war")),
+        "fold_exploiter": ("learns how often the bot folds to each bet and bluffs where it pays",
+                           lambda: FoldExploiter(table, seed=3)),
+        "escalation_trap": ("min-raises like a maniac, folds shoves in small pots, calls them in big ones",
+                            lambda: EscalationTrap(table, seed=3)),
+        "rational_maniac": ("min-raises everything and calls every shove the pot odds justify",
+                            lambda: EscalationTrap(table, seed=3, fold_small=False)),
+        "fuzzer": ("random moves with the bet sizes most likely to break a parser", lambda: Fuzzer(seed=3)),
     }
 
 
@@ -234,3 +246,162 @@ class _Shim:
             node = int(t.child[node, self.bot.memo[i]])
             replay.apply(token)
         return self.lbr.act(state, seat)
+
+
+class Fuzzer(SimplePlayer):
+    """Legal but nasty inputs: random actions with the amounts most likely to trip up a
+    parser or a rescaled replay (min raise, all-in, all-in minus a chip, min raise plus
+    one, odd numbers), plus the occasional timeout-style check or fold."""
+    name = "fuzzer"
+
+    def __init__(self, seed=0):
+        self.rng = np.random.default_rng(seed)
+
+    def decide(self, s):
+        v = s["valid_actions"]
+        r = self.rng.random()
+        if "raise" in v and r < 0.55:
+            lo, hi = min(s["min_raise"], s["max_raise"]), s["max_raise"]
+            picks = [lo, hi, hi - 1, lo + 1, (lo + hi) // 2, lo + int(self.rng.integers(0, max(hi - lo, 1))),
+                     int(lo * 1.01) + 1, hi - 2]
+            amt = int(picks[int(self.rng.integers(len(picks)))])
+            return "raise", int(min(max(amt, lo), hi))
+        if r < 0.85:
+            return ("call", 0) if "call" in v else ("check", 0)
+        return ("fold", 0) if "fold" in v else ("check", 0)
+
+
+def _street_pots(history):
+    """Walk an action history and yield (entry, pot before it, bet to match before it)."""
+    pot, street_bet, phase, current = 0, {}, None, 0
+    for e in history:
+        if e["phase"] != phase:
+            phase, street_bet, current = e["phase"], {}, 0
+        yield e, pot, current
+        a, amt, seat = e["action"], int(e["amount"]), e["seat"]
+        if a in ("post_small_blind", "post_big_blind", "post_ante", "call"):
+            street_bet[seat] = street_bet.get(seat, 0) + amt
+            pot += amt
+            current = max(current, street_bet[seat])
+        elif a == "raise":
+            pot += amt - street_bet.get(seat, 0)
+            street_bet[seat] = amt
+            current = max(current, amt)
+
+
+class FoldExploiter(Attacker):
+    """Learns during the match how often the bot folds to each kind of bet and bluffs
+    wherever that beats the break-even fold rate. Value bets its strong hands, checks
+    or calls the middle by pot odds against a random hand."""
+
+    SIZES = {"small": 0.5, "pot": 1.0, "shove": None}
+
+    def __init__(self, table, seed=0, explore=0.1):
+        super().__init__(table, seed=seed, name="fold exploiter")
+        self.explore = explore
+        self.folds = {}                 # (street, kind) -> [folds, chances]
+
+    def match_start(self, config, seat):
+        super().match_start(config, seat)
+        self.folds = {}
+
+    def _rate(self, key):
+        k, n = self.folds.get(key, (0, 0))
+        return (k + 0.3 * 2) / (n + 2)
+
+    def round_result(self, result):
+        hist = result["action_history"]
+        pending = None
+        for e, pot, current in _street_pots(hist):
+            if e["action"].startswith("post"):
+                continue
+            if pending is not None and e["seat"] != self.seat and e["phase"] == pending[0]:
+                rec = self.folds.setdefault(pending, [0, 0])
+                rec[0] += e["action"] == "fold"
+                rec[1] += 1
+                pending = None
+            if e["seat"] == self.seat and e["action"] == "raise":
+                size = (int(e["amount"]) - current) / max(pot + current, 1)
+                kind = "shove" if size > 2.5 else "pot" if size > 0.7 else "small"
+                pending = (e["phase"], kind)
+
+    def decide(self, s):
+        v, pot, phase = s["valid_actions"], s["pot"], s["phase"]
+        facing = self._facing(s)
+        x = self._strength(s)
+        if phase == "preflop":
+            strong, ok = x < 0.08, x < 0.45
+            if facing == "shove":
+                return self._act(s, "call") if x < 0.1 else self._act(s, "fold")
+        else:
+            strong, ok = x >= 0.7, x >= 0.5
+        if facing in ("raise", "shove"):
+            odds = s["to_call"] / max(pot + s["to_call"], 1)
+            eq = (1 - x) if phase == "preflop" else x
+            if strong and "raise" in v:
+                return self._act(s, "raise", s["max_raise"] if facing == "shove" else 3 * (s["to_call"] + s["max_raise"] - s["your_stack"]))
+            bluff = self._best_bluff(s)
+            if bluff and not ok:
+                return bluff
+            return self._act(s, "call") if eq >= odds else self._act(s, "fold")
+        if strong:
+            return self._act(s, "raise", int(0.75 * pot) + s["to_call"] if phase != "preflop" else int(3 * self.bb))
+        bluff = self._best_bluff(s)
+        if bluff:
+            return bluff
+        if phase == "preflop" and ok:
+            return self._act(s, "raise", int(2.5 * self.bb))
+        return self._act(s, "check")
+
+    def _best_bluff(self, s):
+        """The bet with the best bluff value against the learned fold rates, or None."""
+        if "raise" not in s["valid_actions"]:
+            return None
+        pot, phase = s["pot"], s["phase"]
+        best, best_ev = None, 0.0
+        for kind, frac in self.SIZES.items():
+            risk = s["max_raise"] - (s["max_raise"] - s["your_stack"]) if frac is None else max(frac * pot, s["min_raise"])
+            f = self._rate((phase, kind))
+            ev = f * pot - (1 - f) * risk
+            if ev > best_ev:
+                best, best_ev = kind, ev
+        if best is None and self.rng.random() < self.explore:
+            best = ["small", "pot"][int(self.rng.integers(2))]
+        if best is None:
+            return None
+        if best == "shove":
+            return self._act(s, "raise", s["max_raise"])
+        bet_to = (s["max_raise"] - s["your_stack"]) + s["to_call"] + int(self.SIZES[best] * (pot + s["to_call"]))
+        return self._act(s, "raise", bet_to)
+
+
+class EscalationTrap(Attacker):
+    """Gets filed as a maniac that folds to shoves, then calls shoves in big pots.
+
+    With fold_small=False it is a "rational maniac": min-raises everything and calls
+    every shove the pot odds justify against a random hand.
+
+    It re-raises every raise by the minimum. Facing a shove it folds while the pot is
+    small, so the bot learns that shoving wins. Once the pot is big, it calls whenever
+    the pot odds say it should against a random hand, which is exactly what the bot's
+    escalate-then-shove line runs into."""
+
+    def __init__(self, table, seed=0, big_pot_bb=12, fold_small=True):
+        super().__init__(table, seed=seed, name="escalation trap" if fold_small else "rational maniac",
+                         min_raises=True)
+        self.big = big_pot_bb
+        self.fold_small = fold_small
+
+    def decide(self, s):
+        if self._facing(s) == "shove":
+            dead = [pot for _, pot, _ in _street_pots(s["action_history"])][-1]   # the pot before our shove
+            if self.fold_small and dead < self.big * self.bb:
+                return self._act(s, "fold")
+            cards = [parse(c) for c in s["your_hole_cards"]]
+            b = [parse(c) for c in s["board"]]
+            bd = np.zeros(5, np.int64)
+            bd[:len(b)] = b
+            eq = float(equity_sampled(cards[0], cards[1], bd, len(b), 400))
+            odds = s["to_call"] / max(s["pot"] + s["to_call"], 1)
+            return self._act(s, "call") if eq >= odds else self._act(s, "fold")
+        return super().decide(s)

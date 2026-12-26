@@ -341,6 +341,11 @@ FOLD_PRIOR = (0.35, 2.0)       # folding to our bet or raise
 RERAISE_PRIOR = (0.2, 2.0)     # raising back when we bet or raise
 SHOVER_PRIOR = (0.5, 2.0)      # once an opponent is known to shove or never fold
 JAM_SHARE = 0.6                # a bet that commits this share of the remaining stack counts as a shove
+POT_PRIORS = {"small": (0.5, 2.0), "medium": (0.65, 2.0), "big": (0.8, 2.0)}
+
+
+def pot_bucket(pot_bb):
+    return "small" if pot_bb < 10 else "medium" if pot_bb < 30 else "big"
 
 
 def _post(k, n, prior):
@@ -364,6 +369,7 @@ class OpponentModel:
     spots: dict = field(default_factory=lambda: {k: {"jam": 0, "raise": 0, "fold": 0, "n": 0} for k in PRIORS})
     vs_jam: list = field(default_factory=lambda: [0, 0])                          # [calls, chances]
     vs_bet: list = field(default_factory=lambda: [0, 0, 0])                       # [folds, raises, chances]
+    vs_jam_pot: dict = field(default_factory=lambda: {k: [0, 0] for k in POT_PRIORS})   # by pot size
 
     def rate(self, spot):
         """Share of chances it shoved in this spot."""
@@ -424,15 +430,19 @@ class OpponentModel:
         x = self.spots[spot]
         return _post(x["raise"] if mode == "maniac" else x["jam"], x["n"], SHOVER_PRIOR)
 
-    def continues_vs_shove(self):
+    def continues_vs_shove(self, pot_bb=None):
         """Chance it calls when we shove. A bot that shoves a hand calls a shove with it
-        too, so until we have seen it face a shove, its own shove rate is the prior."""
+        too, so until we have seen it face a shove, its own shove rate is the prior.
+        With pot_bb, against a maniac: the rate seen in pots of about that size. A sensible
+        bot calls more as the pot grows, so folding small pots proves nothing about big ones."""
         mode = self.mode()
         if mode not in ("jam", "maniac"):
             return self.call_jam_rate()
         if mode == "maniac":
             # never folding to a normal raise says nothing about shoves: only what it did
             # when it was shoved on counts (a min-raiser that folds to shoves is a steal)
+            if pot_bb is not None:
+                return _post(*self.vs_jam_pot[pot_bucket(pot_bb)], POT_PRIORS[pot_bucket(pot_bb)])
             return _post(*self.vs_jam, SHOVER_PRIOR)
         return _post(*self.vs_jam, (max(0.2, self.aggression("open")), SHOVER_PRIOR[1]))
 
@@ -446,12 +456,16 @@ class OpponentModel:
         'k', 'c', 'f' or 'b', facing is what the actor faced ('none', 'limp',
         'raise', 'jam') and jam says whether a bet was a shove. Only the
         opponent's moves are counted."""
-        for seat, kind, street, facing, jam in actions:
+        for seat, kind, street, facing, jam, *pot in actions:
             if seat != opp:
                 continue
             if facing == "jam":
                 self.vs_jam[0] += kind == "c"
                 self.vs_jam[1] += 1
+                if pot:
+                    rec = self.vs_jam_pot[pot_bucket(pot[0])]
+                    rec[0] += kind == "c"
+                    rec[1] += 1
                 continue
             if facing == "raise":
                 self.vs_bet[0] += kind == "f"
@@ -469,7 +483,8 @@ class OpponentModel:
 
 
 def describe(replayed, stack):
-    """Turn a replayed hand into the (seat, kind, street, facing, jam) tuples OpponentModel wants.
+    """Turn a replayed hand into the (seat, kind, street, facing, jam, pot) tuples OpponentModel
+    wants, pot being what was in the middle before the actor's move, in big blinds.
 
     replayed: [(state_before, token)] in order, from replaying the hand on the engine
     with `stack` as the effective stack."""
@@ -492,5 +507,5 @@ def describe(replayed, stack):
             left = stack - before.contrib[me]
             jam = (n - before.street_in[me]) >= JAM_SHARE * max(left, 1)
             last_bet_jam[street] = jam
-        out.append((me, token[0], street, facing, jam))
+        out.append((me, token[0], street, facing, jam, (before.pot - before.to_call()) / 100.0))
     return out

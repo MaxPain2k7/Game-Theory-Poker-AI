@@ -48,3 +48,24 @@ def test_bot_beats_the_attacks_that_used_to_beat_it(table, attack):
     _, make = named_attackers(table)[attack]
     wins, _ = run_matches(lambda: ArenaPlayer(load_agents(search=False), table), make, 60, seed=17)
     assert wins >= 36
+
+
+@ready
+def test_bot_tests_a_maniac_instead_of_folding_forever(table):
+    # with no data on whether a maniac calls shoves, the draws must sometimes say it folds
+    player = ArenaPlayer(load_agents(search=False), table, seed=4)
+    for _ in range(4):
+        player.model.record_hand([(0, "b", 0, "none", False), (1, "b", 0, "raise", False),
+                                  (0, "b", 0, "raise", False), (1, "b", 0, "raise", False)], 1)
+    player.live = player.model
+    assert player.model.mode() == "maniac"
+    draws = [player._calls_vs_shove(3.0) for _ in range(200)]
+    assert min(draws) < 0.2 and max(draws) > 0.6
+
+
+@ready
+def test_bot_beats_the_escalation_trap(table):
+    from poker_cfr.holdem.redteam import EscalationTrap
+    wins, _ = run_matches(lambda: ArenaPlayer(load_agents(search=False), table), lambda: EscalationTrap(table, seed=3),
+                          100, seed=23)
+    assert wins >= 50

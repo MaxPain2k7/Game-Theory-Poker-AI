@@ -325,6 +325,8 @@ class ArenaPlayer:
         Against a maniac's raise, continuing means shoving."""
         f = self._range_rate(spot, eff_bb)
         short = state.street == 0 and eff_bb <= PUSH_FOLD_BB
+        if facing == "raise" and self._escalate():
+            return self._escalate_move(s, valid, state, hole)
         if self._shover_mode():
             f = self.live.aggression(spot) if facing == "raise" else f
             e = self._equity_vs(hole, s.get("board", []), f)
@@ -347,9 +349,36 @@ class ArenaPlayer:
             return self._call(valid) if e >= to_call / max(pot + to_call, 1) else self._fold(valid)
         return None
 
+    def _escalate(self):
+        """Is this a bot that re-raises nearly every raise but folds to shoves? Then the best
+        play is to keep raising big until the pot is fat, then shove into its fold."""
+        m = self.live
+        return (self.use_match_value and m.mode() == "maniac" and m.vs_jam[1] >= 2
+                and m.continues_vs_shove() <= 0.4)
+
+    def _escalate_move(self, s, valid, state, hole):
+        """Raise to three times its bet while that commits under 40% of the stack, else shove.
+        Its shove-calling range is its best hands, so with a share c of calls over 25% only
+        hands with a fair chance against that range play."""
+        c = self.live.continues_vs_shove()
+        if c > 0.25 and self._equity_vs(hole, s.get("board", []), c) < 0.35:
+            return self._fold(valid)
+        self.stats["escalate"] = self.stats.get("escalate", 0) + 1
+        bounds = state.raise_bounds()
+        if bounds is None:
+            return self._call(valid)
+        me, opp = state.to_act, 1 - state.to_act
+        to = max(3 * state.street_in[opp], bounds[0], 3 * BB)
+        committed = state.contrib[me] + (to - state.street_in[me])
+        if committed >= 0.4 * state.stack or to >= bounds[1]:
+            return self._shove(s, valid)
+        return self._to_wire(f"b{int(to)}", state, s, valid)
+
     def _button_vs_shover(self, s, valid, state, cls):
         """First move on the button against a shover: fold, shove, or a small open that
         steals the blinds whenever it folds."""
+        if self._escalate():
+            return self._escalate_move(s, valid, state, [c for c in s.get("your_hole_cards", [])])
         mv = self._match_value()
         n0, _, _ = self._stack_terms(s)
         self.stats["match_value"] += 1

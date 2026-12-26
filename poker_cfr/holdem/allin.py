@@ -397,13 +397,15 @@ class OpponentModel:
         pre = [self.spots[k] for k in ("open", "vs_limp", "vs_raise")]
         jams = sum(x["jam"] for x in pre)
         folds = sum(x["fold"] for x in pre)
+        small = sum(x["raise"] - x["jam"] for x in pre)       # preflop raises short of a shove
         n = sum(x["n"] for x in pre)
         if n >= 3:
             jam_rate = (jams + 0.1) / (n + 2.0)
             push_fold = (jams + folds) / n
-            if jam_rate >= 0.45 or (n >= 4 and push_fold >= 0.85 and jam_rate >= 0.15):
+            # a push/fold bot never makes small raises: one that does is something else
+            if jam_rate >= 0.45 or (n >= 5 and push_fold >= 0.85 and jam_rate >= 0.15 and small <= 0.1 * n):
                 return "jam"
-        if self.vs_bet[2] >= 2 and self.reraise_rate() >= 0.6 and self.fold_rate() <= 0.2:
+        if self.vs_bet[2] >= 3 and self.reraise_rate() >= 0.65 and self.fold_rate() <= 0.2:
             return "maniac"
         if self.vs_bet[2] >= 5 and self.reraise_rate() <= 0.15 and self.fold_rate() <= 0.1:
             return "station"
@@ -428,10 +430,11 @@ class OpponentModel:
         mode = self.mode()
         if mode not in ("jam", "maniac"):
             return self.call_jam_rate()
-        calls = _post(*self.vs_jam, (max(0.2, self.aggression("open")), SHOVER_PRIOR[1]))
         if mode == "maniac":
-            return max(calls, 1.0 - _post(self.vs_bet[0], self.vs_bet[2], (0.5, SHOVER_PRIOR[1])))
-        return calls
+            # never folding to a normal raise says nothing about shoves: only what it did
+            # when it was shoved on counts (a min-raiser that folds to shoves is a steal)
+            return _post(*self.vs_jam, SHOVER_PRIOR)
+        return _post(*self.vs_jam, (max(0.2, self.aggression("open")), SHOVER_PRIOR[1]))
 
     def shoves_more_than_normal(self, spot):
         return self.chances(spot) >= 3 and self.rate(spot) > 2 * PRIORS[spot][0]

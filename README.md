@@ -434,6 +434,17 @@ chipzen run-external chipzen_bot.py      # bot id and token go in chipzen.toml, 
 
 A common suggestion for beating fixed GTO-style bots is to fold more in small pots and call far wider in big ones, since a balanced strategy's big-pot bluffs are sized for a caller who calls at the balanced rate. `BigPotCaller` in `redteam.py` plays that way and only bets for value. Twelve versions were screened in Chipzen's format and the three best got 300 matches each against the arena bot: the best won 42.3% (calls pots over 25bb with 40% equity), the others 41.3% and 38.7%. The bot holds up, so nothing was changed. It is now one of the named attacks.
 
+### Red team, round 3
+
+Two more attacks built by reading the bot's public code, each in Chipzen's format, best version over 300 matches:
+
+| attack | idea | attacker wins |
+|---|---|---|
+| `PreflopPresser` | min re-raise our opens and raise every limp, since the bot folds some hands to tiny re-raises (seen live against PluriBot) | 39.0% |
+| `SizeReader` | remember our hand at every showdown by bet size, all season, then call or fold by how strong we have been at that size | 46.3% |
+
+Neither beats the bot. It folds a few hands too many to tiny re-raises, but it fights back often enough that re-raising everything costs more than it wins, and its bet sizes don't give its hand away. No change was made. Both are named attacks now.
+
 ### Against the real Chipzen field
 
 Everything above was tested against bots I wrote. Chipzen published 248,000 hands between its 11 house bots, with every hole card shown ([Kaggle](https://www.kaggle.com/datasets/daveatchipzen/llm-poker-bots-248k-holdem-hands)), so the field itself can be rebuilt. `poker_cfr/holdem/field.py` replays every hand and records each action with its spot (position, what the bot faced, bet size, stack depth) and how strong the hand was (preflop rank, or equity against a random hand after the flop). Each bot becomes a table of what it does in each spot with each strength of hand, plus the raise sizes it uses. Where the data is thin, it backs off to coarser spots.

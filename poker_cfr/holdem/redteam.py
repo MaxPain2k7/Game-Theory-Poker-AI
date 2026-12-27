@@ -27,11 +27,13 @@ automatic search over attackers (arena_redteam.py).
 
 from __future__ import annotations
 
+import collections
+
 import numpy as np
 
 from .arena_sim import SimplePlayer
 from .cards import parse, preflop_class
-from .evaluator import equity_sampled
+from .evaluator import equity_sampled, river_strength
 
 
 class Attacker(SimplePlayer):
@@ -192,6 +194,65 @@ class BigPotCaller(Attacker):
         return self._act(s, "call") if x >= odds + self.small_margin else self._act(s, "fold")
 
 
+class PreflopPresser(Attacker):
+    """Min re-raises our opens and raises our limps with most hands; plays honest after the flop."""
+    def __init__(self, table, seed=0, rr=0.75, limp_raise=1.0, cbet_bluff=0.3, **kw):
+        super().__init__(table, seed=seed, name="presser", open_raise=0.75, open_call=1.01, open_size=2.5, post_bluff=cbet_bluff, post_size=0.4, **kw)
+        self.rr, self.limp_raise = rr, limp_raise
+    def decide(self, s):
+        if s["phase"] != "preflop":
+            return super().decide(s)
+        f = self._facing(s); x = self._strength(s)
+        if f == "limp":
+            return self._act(s, "raise", int(4 * self.bb)) if x < self.limp_raise else self._act(s, "check")
+        if f == "raise":
+            n_raises = sum(1 for h in s["action_history"] if h["phase"] == "preflop" and h["action"] == "raise")
+            if n_raises <= 1:      # our open: re-raise by the minimum with most hands
+                if x < self.rr: return self._act(s, "raise", s["min_raise"])
+                return self._act(s, "call") if x < min(1.0, self.rr + 0.15) else self._act(s, "fold")
+            return self._act(s, "call") if x < 0.25 else self._act(s, "fold")    # we fought back
+        return super().decide(s)
+
+
+def _size_bucket(frac):
+    return 0 if frac < 0.4 else 1 if frac < 0.8 else 2 if frac < 1.5 else 3
+
+class SizeReader(Attacker):
+    """Learns how strong our bot's hands are behind each bet size, from showdowns, and calls or folds on that."""
+    def __init__(self, table, seed=0, margin=0.0, min_seen=3, **kw):
+        super().__init__(table, seed=seed, name="size reader", **kw)
+        self.shown = collections.defaultdict(list)    # (street, size bucket) -> strengths of our shown hands
+        self.margin, self.min_seen = margin, min_seen
+        self.our_bets = []
+    def round_start(self, state):
+        super().round_start(state); self.our_bets = []; self.board = []
+    def decide(self, s):
+        self.board = list(s["board"])
+        if s["phase"] != "preflop" and s["to_call"] > 0:
+            frac = s["to_call"] / max(s["pot"] - s["to_call"], 1)
+            key = (s["phase"], _size_bucket(frac)); self.our_bets.append(key)
+            seen = self.shown[key]
+            if len(seen) >= self.min_seen:
+                cards = [parse(c) for c in s["your_hole_cards"]]; b = [parse(c) for c in s["board"]]
+                if len(b) == 5:
+                    mine = float(river_strength(cards[0], cards[1], np.array(b, np.int64)))
+                else:
+                    mine = self._strength(s)
+                beat = np.mean([v < mine for v in seen])
+                odds = s["to_call"] / (s["pot"] + s["to_call"])
+                return self._act(s, "call") if beat >= odds + self.margin else self._act(s, "fold")
+        return super().decide(s)
+    def round_result(self, result):
+        sd = result.get("showdown") or []
+        ours = [x for x in sd if int(x.get("seat", -1)) != self.seat]
+        if not ours or not self.our_bets: return
+        board = self.board
+        if len(board) != 5: return
+        h = [parse(c) for c in ours[0]["hole_cards"]]
+        st = float(river_strength(h[0], h[1], np.array([parse(c) for c in board], np.int64)))
+        for key in set(self.our_bets): self.shown[key].append(st)
+
+
 def named_attackers(table):
     """The hand-written attacks, as factories."""
     return {
@@ -216,6 +277,10 @@ def named_attackers(table):
         "rational_maniac": ("min-raises everything and calls every shove the pot odds justify",
                             lambda: EscalationTrap(table, seed=3, fold_small=False)),
         "fuzzer": ("random moves with the bet sizes most likely to break a parser", lambda: Fuzzer(seed=3)),
+        "preflop_presser": ("min re-raises half our opens and raises every limp",
+                            lambda: PreflopPresser(table, seed=6, rr=0.5, limp_raise=1.0, cbet_bluff=0.3)),
+        "size_reader": ("learns how strong we are behind each bet size from showdowns",
+                        lambda: SizeReader(table, seed=7, margin=-0.05, min_seen=2)),
         "big_pot_caller": ("folds small pots, calls big ones with 40% equity, bets only for value",
                            lambda: BigPotCaller(table, seed=5, big_bb=25, big_eq=0.4, small_margin=0.05)),
     }

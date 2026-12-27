@@ -23,6 +23,7 @@ is warmed up before the first match so no early decision runs into the clock.
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from pathlib import Path
@@ -34,6 +35,7 @@ from poker_cfr.holdem.arena import ArenaPlayer, load_agents
 from poker_cfr.holdem.memory import OpponentMemory
 
 TABLE = PreflopTable.load()
+HAND_LOG = Path(os.environ.get("CHIPZEN_HAND_LOG") or Path(__file__).resolve().parent / "hands_log.jsonl")
 SEARCH = os.environ.get("CHIPZEN_SEARCH") == "1"      # set CHIPZEN_SEARCH=1 to turn river search on
 MEMORY = OpponentMemory(os.environ.get("CHIPZEN_MEMORY") or Path(__file__).resolve().parent / "opponent_memory.json")
 
@@ -94,7 +96,23 @@ class GameTheoryBot(Bot):
             pass
 
     def on_round_result(self, message: dict) -> None:
-        self.player.round_result(message.get("result", {}) or {})
+        result = message.get("result", {}) or {}
+        self.player.round_result(result)
+        self._log_hand(result)
+
+    def _log_hand(self, result):
+        """One line per hand in hands_log.jsonl: our cards, the board and everything the
+        server sent about the result, so lost matches can be gone through afterwards."""
+        try:
+            h = self.player.hand
+            line = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "opponent": self.opponent,
+                    "seat": self.player.me, "hand": getattr(h, "number", None),
+                    "hole": list(getattr(h, "hole", []) or []), "board": list(self.player.last_board or []),
+                    "result": result}
+            with open(HAND_LOG, "a", encoding="utf-8") as f:
+                f.write(json.dumps(line, default=str) + "\n")
+        except Exception:
+            pass                        # the log is a bonus: never let it break a match
 
     def decide(self, state: GameState) -> Action:
         if self.player.hand is None or self.player.hand.number != state.hand_number:

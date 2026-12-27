@@ -153,3 +153,31 @@ def test_chipzen_sdk_bot_plays_through_the_sdk(tmp_path):
     again = mod.GameTheoryBot()
     SDKSeat(again, opponent_name="RandomBot").match_start({}, 0)
     assert again.player.prior is not None          # the rematch starts from the memory
+
+
+@needs_bot
+@needs_table
+def test_short_all_in_big_blind_never_gets_a_free_fold(table):
+    # the big blind has 30 chips at 50/100 and posts them all: calling risks nothing it can't win back
+    p = ArenaPlayer(load_agents(search=False), table)
+    p.match_start({"small_blind": 50, "big_blind": 100}, 0)
+    p.round_start({"hand_number": 7, "dealer_seat": 0, "your_hole_cards": ["7c", "2d"],
+                   "stacks": [10_000, 30], "post_blind_stacks": [9_950, 0]})
+    hist = [{"seat": 0, "action": "post_small_blind", "amount": 50, "phase": "preflop"},
+            {"seat": 1, "action": "post_big_blind", "amount": 30, "phase": "preflop"}]
+    move = p.decide({"phase": "preflop", "board": [], "your_hole_cards": ["7c", "2d"], "pot": 80,
+                     "your_stack": 9_950, "opponent_stacks": [0], "to_call": 50, "min_raise": 200,
+                     "max_raise": 9_950, "valid_actions": ["fold", "call"], "action_history": hist})
+    assert move == ("call", 0)
+    assert p.hand.bb == 100          # a short post never lowers the blind level
+
+
+@needs_table
+def test_deep_stacks_solve_inside_the_clock(table):
+    import time
+    from poker_cfr.holdem.allin import ScaledMatchValue
+    start = time.time()
+    mv = ScaledMatchValue(table, 1_600, 0.6, 0.5, g=0.5, fold_f=0.5, fold_g=0.5)   # 800 big blinds each
+    assert time.time() - start < 5
+    call, fold = mv.all_in_or_fold(1_600, 2, 0.85, False)
+    assert 0 <= fold <= call <= 1

@@ -34,7 +34,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .allin import JAM_SHARE, MatchValue, OpponentModel, PreflopTable, describe, push_fold
+from .allin import JAM_SHARE, OpponentModel, PreflopTable, ScaledMatchValue, describe, push_fold
 from .betting import BB
 from .cards import parse, preflop_class
 from .engine import HandState
@@ -88,6 +88,9 @@ class ArenaPlayer:
         self.me = 0
         self.hand: Hand | None = None
         self.config = {}
+        self.small_shown = (0, 0)             # showdowns after small-bet defense calls: (count, strong hands)
+        self.small_call_hand = None
+        self.last_board = []
         self.stats = {"blueprint": 0, "push_fold": 0, "match_value": 0, "exploit_call": 0, "station": 0, "fallback": 0}
 
     # ---- match and hand events
@@ -100,12 +103,12 @@ class ArenaPlayer:
     def match_start(self, game_config: dict, your_seat: int):
         self.config = dict(game_config or {})
         self.me = int(your_seat)
+        self.bb_level = 0
 
     def round_start(self, state: dict):
         stacks = [int(s) for s in state.get("stacks", [])]
-        posted = [a - b for a, b in zip(stacks, state.get("post_blind_stacks", stacks))]
-        bb = max(posted) if posted and max(posted) > 0 else int(self.config.get("big_blind", BB))
-        sb = min(posted) if posted and min(posted) > 0 else int(self.config.get("small_blind", bb // 2))
+        posted = [a - b for a, b in zip(stacks, state.get("post_blind_stacks", stacks) or stacks)]
+        bb, sb = self._blind_level(max(posted) if posted else 0)
         self.hand = Hand(int(state.get("hand_number", 0)), int(state.get("dealer_seat", 0)),
                          list(state.get("your_hole_cards", [])), stacks, bb, sb)
         for a in self.agents.values():
@@ -121,6 +124,22 @@ class ArenaPlayer:
     def _round_result(self, result: dict):
         if self.hand is None:
             return
+        if self.small_call_hand == self.hand.number:
+            # we called a small bet: if it went to showdown, was the bettor strong?
+            self.small_call_hand = None
+            shown = [x for x in (result.get("showdown") or []) if int(x.get("seat", -1)) != self.me]
+            if shown and len(self.last_board) == 5 and shown[0].get("hole_cards"):
+                opp = [parse(c) for c in shown[0]["hole_cards"]]
+                bd = np.array([parse(c) for c in self.last_board], np.int64)
+                mask = valid_mask(list(bd))
+                for c in opp:
+                    mask &= (COMBOS[:, 0] != c) & (COMBOS[:, 1] != c)
+                strength = _river_all(COMBOS, mask, bd).astype(np.float64)
+                from .evaluator import river_strength
+                theirs = river_strength(opp[0], opp[1], bd)
+                beats = float((strength[mask] < theirs).mean())
+                n, strong = self.small_shown
+                self.small_shown = (n + 1, strong + (beats >= 0.7))
         try:
             replay = self._replay(result.get("action_history", []), board=[], hole=None)
         except ValueError:
@@ -168,6 +187,22 @@ class ArenaPlayer:
     def _hero_engine_seat(self):
         return 0 if self.me == self.hand.dealer else 1
 
+    def _blind_level(self, posted_big=0, posted_small=0):
+        """(big blind, small blind) right now.
+
+        Nothing in the protocol states the current level: it shows up only in the posts,
+        and a big blind short of chips posts less than the level (it is all-in for what
+        it has). Blinds only ever go up, so the level is the largest post seen this match,
+        with the small blind's post scaled up by the configured ratio."""
+        cfg_bb = int(self.config.get("big_blind", 0) or 0)
+        cfg_sb = int(self.config.get("small_blind", 0) or 0)
+        ratio = cfg_bb / cfg_sb if cfg_bb and cfg_sb else 2.0
+        level = max(getattr(self, "bb_level", 0), cfg_bb, int(posted_big), int(round(posted_small * ratio)))
+        if level <= 0:
+            level = BB
+        self.bb_level = level
+        return level, max(1, int(round(level / ratio)))
+
     def _blinds(self, history):
         sb = bb = 0
         for e in history:
@@ -175,7 +210,8 @@ class ArenaPlayer:
                 sb = int(e.get("amount", 0))
             elif e.get("action") == "post_big_blind":
                 bb = int(e.get("amount", 0))
-        return sb, bb
+        big, small = self._blind_level(bb, sb)
+        return small, big
 
     def _effective(self):
         h = self.hand
@@ -251,9 +287,10 @@ class ArenaPlayer:
         h = self.hand
         history = s.get("action_history", [])
         sb, bb = self._blinds(history)
-        if bb > 0 and bb != h.bb:
+        if bb != h.bb:
             h.bb, h.sb = bb, sb
         board = list(s.get("board", []))
+        self.last_board = board
         hole = list(s.get("your_hole_cards", h.hole))
         replay = self._replay(history, board, hole)
         eff = self._effective()
@@ -299,7 +336,33 @@ class ArenaPlayer:
             token = self._vs_station(token, state, hole, s)
         if self.defense and token == "f" and facing == "raise" and state.street > 0:
             token = self._bluff_catch(token, state, hole, s)
+        if self.defense and token == "f" and facing == "raise" and state.street > 0:
+            token = self._small_bet_defense(token, state, hole, s)
         return self._to_wire(token, state, s, valid)
+
+    def _small_bet_defense(self, token, state, hole, s):
+        """Don't fold too much to small bets.
+
+        The smallest bet in the blueprint's tree is half the pot, so a bet of a tenth of
+        the pot gets read as a half-pot bet, and the bot folded 15% of the time to it
+        where 9% is the break-even for a pure bluff. Against bets of 40% of the pot or
+        less, a fold becomes a call when the equity beats the pot odds by 5 points against
+        the top half of hands (the top three quarters for bets of a fifth of the pot or less),
+        or the opponent's own betting share if it bets more often than that."""
+        to_call = state.to_call()
+        if to_call > 0.4 * (state.pot - to_call):
+            return token
+        n, strong = self.small_shown
+        if n >= 4 and (strong + 0.5) / (n + 1) >= 0.75:
+            return token                 # its small bets keep turning out to be strong hands: stop paying them off
+        odds = to_call / state.pot
+        share = 0.75 if to_call <= 0.2 * (state.pot - to_call) else 0.5     # tiny bets are rarely pure value
+        share = max(share, self.live.raise_rate("post"))
+        if self._equity_vs(hole, s.get("board", []), share) >= odds + 0.05:
+            self.stats["small_bet_call"] = self.stats.get("small_bet_call", 0) + 1
+            self.small_call_hand = self.hand.number
+            return "c"
+        return token
 
     def _bluff_catch(self, token, state, hole, s):
         """Against an opponent that bets most of the time after the flop, its betting range is
@@ -514,7 +577,9 @@ class ArenaPlayer:
             if near:
                 best = min(near, key=lambda k: sum(abs(a - b) for a, b in zip(k[1:], key[1:])))
                 start = (_MV_CACHE[best].v_sb, _MV_CACHE[best].v_bb)
-            _MV_CACHE[key] = MatchValue(self.table, total_bb, f, c, g=g, fold_f=ff, fold_g=fg, start=start)
+            if total_bb > ScaledMatchValue.MAX_TOTAL_BB:
+                start = None
+            _MV_CACHE[key] = ScaledMatchValue(self.table, total_bb, f, c, g=g, fold_f=ff, fold_g=fg, start=start)
         return _MV_CACHE[key]
 
     def _push_fold(self, eff_bb):
@@ -524,7 +589,12 @@ class ArenaPlayer:
         return _PF_CACHE[key]
 
     def _tiny_stack(self, s, valid, hole):
-        """Under one big blind effective: get it in with anything better than average."""
+        """Under one big blind effective: get it in with anything better than average.
+        Against an opponent that is already all-in, calling risks only what it can match,
+        which the pot more than pays for, so it always calls."""
+        opp = s.get("opponent_stacks") or [1]
+        if opp[0] == 0 and "call" in valid:
+            return ("call", 0)
         cls = preflop_class(*[parse(c) for c in hole])
         if self.table.vs_random[cls] >= 0.5 or int(s.get("to_call", 0)) == 0:
             return self._shove(s, valid) if "raise" in valid else self._call(valid)

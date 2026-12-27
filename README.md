@@ -318,14 +318,14 @@ Against a normal opponent (the plain blueprint, over 3,004 decisions in 10 match
 | opponent | arena bot wins | 95% interval | plain blueprint wins |
 |---|---|---|---|
 | always all-in | **67.5%** | +/- 4.6% | 47.2% |
-| raises the pot every time, never folds | **59.2%** | +/- 4.8% | 20.5% |
-| shoves its best 30%, folds the rest | **69.5%** | +/- 4.5% | 61.5% |
-| shoves its best 60%, folds the rest | **61.5%** | +/- 4.8% | 50.0% |
-| calling station | **89.2%** | +/- 3.0% | 86.5% |
-| random moves and sizes | **62.3%** | +/- 4.8% | 50.5% |
-| the plain blueprint bot | **56.2%** | +/- 4.9% | (itself) |
+| raises the pot every time, never folds | **57.5%** | +/- 4.8% | 23.0% |
+| shoves its best 30%, folds the rest | **68.8%** | +/- 4.5% | 61.5% |
+| shoves its best 60%, folds the rest | **61.5%** | +/- 4.8% | 49.2% |
+| calling station | **89.8%** | +/- 3.0% | 86.0% |
+| random moves and sizes | **66.2%** | +/- 4.6% | 46.8% |
+| the plain blueprint bot | **56.0%** | +/- 4.9% | (itself) |
 
-Without the defense the blueprint loses to every shover. Against the pot raiser it wins only 20.5%. Against always all-in the arena bot is within a point of the 68.9% ceiling. With blinds doubling every 25 hands (`results/arena_eval_escalating.md`) the gap gets bigger: 64.8% against always all-in where the plain bot wins 33.5%. Against the 60% shover it's 59.8% to 28.7%.
+Without the defense the blueprint loses to every shover. Against the pot raiser it wins only 23%. Against always all-in the arena bot is within a point of the 68.9% ceiling. With blinds doubling every 25 hands (`results/arena_eval_escalating.md`) the gap gets bigger: 64.8% against always all-in where the plain bot wins 33.5%. Against the 60% shover it's 59.8% to 28.7%.
 
 ### Red team: attacking it with its own code
 
@@ -412,6 +412,16 @@ Each row is within its own noise (about +/- 5%), but all five steady opponents m
 
 Building this turned up one more real bug: `round_result` had no error guard, so an exception there (an overflow in the first version of the check, in a long match) would have crashed the bot mid-match. Every event hook now has one.
 
+### Bug hunt: how would you beat a bot like this?
+
+The cheapest way to beat any bot is to find where it misreads the game, so the last pass went through the bot's assumptions and the ways an attacker could get it to misbehave:
+
+- **Protocol assumptions, checked against Chipzen's spec:** the button posts the small blind and acts first preflop, raises are "raise to" a street total and there are four action strings ("all_in" is not one). All held.
+- **Short all-in big blind (a real bug).** When a nearly busted opponent posts less than a full big blind, the history shows the short amount. The bot took it as the big blind, which broke its rescaling. A fallback rule could then fold the small blind, although calling there is free: the server returns the part the short stack can't match. That happens right at the end of matches. The blind level is now the largest post seen in the match (blinds only go up), and the bot never folds to an opponent that is already all-in for less.
+- **Thinking past the clock (a real bug).** The match-value solve costs the cube of the stack depth: 0.2 seconds at 100 big blinds each, 4.6 at 400 and 36 at 800. A timeout counts as a fold. Deeper matches are now solved at 200 big blinds each with everything scaled down (0.8 seconds at 800).
+- **A silent replay error.** A replay that got amounts wrong wouldn't crash anything, it would just make the bot play the wrong hand. Every decision in 200 matches (odd blinds, uneven stacks, blind jumps, nasty bet sizes) compared the replay's to-call and pot with the server's: 0 mismatches in 5,113 decisions.
+- **Bet sizes the blueprint never trained on.** The classic attack on an abstraction-based bot. Bluffing random hands at five sizes 40% of the time (under the bluff catcher's trigger) showed the bot folding 15% to bets of a tenth of the pot, where 9% is break-even, because the smallest bet it knows is half the pot. Against bets of 40% of the pot or less, a fold now becomes a call when the equity beats the pot odds by 5 points against a range for the bettor (the top three quarters of hands for the tiniest bets). That rule can be farmed by a bot that bets small only with strong hands, so the bot watches what those small bets turn out to be at showdown and stops calling them once three quarters of at least four showdowns were strong hands. Tiny-bet bluffs went from +0.07 pots each to about break-even.
+
 Playing it on Chipzen:
 
 ```bash
@@ -465,7 +475,7 @@ python arena_eval.py --matches 400                        # elimination matches 
 python arena_redteam.py                                   # attack the arena bot, about 20 minutes
 python arena_season.py --seasons 60                       # opponent memory across seasons
 chipzen run-external chipzen_bot.py                       # play on Chipzen (bot id and token in chipzen.toml)
-pytest -q                                                 # 95 tests
+pytest -q                                                 # 97 tests
 ```
 
 Pretrained strategies for all four games are in `strategies/`. Leduc-13 reaches 9.5e-05 exploitability after 2,000 CFR+ iterations (20 seconds). Tests run on every push through GitHub Actions.
@@ -507,7 +517,7 @@ models/holdem_bot_dist.npz   the histogram-bucket version
 models/holdem_bot_{100,50,25}bb.npz   blueprints for shallower stacks
 models/preflop_equity.npz    169 x 169 preflop all-in equities
 docs/                browser game (GitHub Pages ready)
-tests/               95 tests, checked against independent known values
+tests/               97 tests, checked against independent known values
 ```
 
 ## What's next

@@ -325,6 +325,33 @@ class MatchValue:
         return allin, self.value(stack_start - invested, nxt)
 
 
+class ScaledMatchValue:
+    """MatchValue for deep stacks, solved on a smaller grid.
+
+    The solve costs the cube of the stack depth (36s at 800 big blinds each, long
+    past the move clock), so deeper matches are solved at MAX_TOTAL_BB chips in
+    play and every stack, bet and pot is scaled down to match."""
+
+    MAX_TOTAL_BB = 400
+
+    def __init__(self, table, total_bb, *args, **kw):
+        self.factor = min(1.0, self.MAX_TOTAL_BB / total_bb)
+        self.mv = MatchValue(table, total_bb * self.factor, *args, **kw)
+        self.total = self.mv.total
+        self.v_sb, self.v_bb = self.mv.v_sb, self.mv.v_bb
+
+    def value(self, half_bb, on_button_next):
+        return self.mv.value(half_bb * self.factor, on_button_next)
+
+    def all_in_or_fold(self, stack_start, invested, equity, on_button_now, fold_equity=0.0, their_chips=None):
+        f = self.factor
+        return self.mv.all_in_or_fold(stack_start * f, invested * f, equity, on_button_now, fold_equity,
+                                      None if their_chips is None else their_chips * f)
+
+    def button_choice(self, stack_start, cls_idx):
+        return self.mv.button_choice(stack_start * self.factor, cls_idx)
+
+
 # ---- what the opponent does in each kind of spot
 
 # prior share of shoves in each spot where the opponent moves first or faces our move,

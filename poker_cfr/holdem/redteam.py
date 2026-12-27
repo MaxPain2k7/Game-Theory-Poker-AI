@@ -165,6 +165,33 @@ class Attacker(SimplePlayer):
         return self._act(s, "check")
 
 
+class BigPotCaller(Attacker):
+    """The reddit exploit against fixed "GTO" bots: over-fold small pots, over-call big ones.
+
+    A balanced strategy bluffs big pots at the rate that makes calling break even against
+    a caller who calls at the balanced rate. A bot that calls far wider once the pot is
+    big makes those bluffs lose, and folding more in small pots gives up little. Its own
+    bets are value only, so it gives nothing back when it bets.
+    """
+
+    def __init__(self, table, seed=0, big_bb=20.0, big_eq=0.35, small_margin=0.15, name="big pot caller", **params):
+        super().__init__(table, seed=seed, name=name, post_bluff=0.0, post_bet_eq=0.7, vs_raise_call=0.35, **params)
+        self.big_bb, self.big_eq, self.small_margin = big_bb, big_eq, small_margin
+
+    def decide(self, s):
+        facing = self._facing(s)
+        if s["phase"] == "preflop" or facing not in ("raise", "shove"):
+            return super().decide(s)
+        x = self._strength(s)
+        odds = s["to_call"] / max(s["pot"] + s["to_call"], 1)
+        big = s["pot"] + s["to_call"] >= self.big_bb * self.bb or s["to_call"] >= 0.75 * max(s["pot"] - s["to_call"], 1)
+        if x >= self.p["post_shove_eq"]:
+            return self._act(s, "raise", s["max_raise"])
+        if big:
+            return self._act(s, "call") if x >= self.big_eq else self._act(s, "fold")
+        return self._act(s, "call") if x >= odds + self.small_margin else self._act(s, "fold")
+
+
 def named_attackers(table):
     """The hand-written attacks, as factories."""
     return {
@@ -189,6 +216,8 @@ def named_attackers(table):
         "rational_maniac": ("min-raises everything and calls every shove the pot odds justify",
                             lambda: EscalationTrap(table, seed=3, fold_small=False)),
         "fuzzer": ("random moves with the bet sizes most likely to break a parser", lambda: Fuzzer(seed=3)),
+        "big_pot_caller": ("folds small pots, calls big ones with 40% equity, bets only for value",
+                           lambda: BigPotCaller(table, seed=5, big_bb=25, big_eq=0.4, small_margin=0.05)),
     }
 
 

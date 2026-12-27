@@ -34,12 +34,15 @@ from poker_cfr.holdem.arena import ArenaPlayer, load_agents
 from poker_cfr.holdem.memory import OpponentMemory
 
 TABLE = PreflopTable.load()
+SEARCH = os.environ.get("CHIPZEN_SEARCH") == "1"      # set CHIPZEN_SEARCH=1 to turn river search on
 MEMORY = OpponentMemory(os.environ.get("CHIPZEN_MEMORY") or Path(__file__).resolve().parent / "opponent_memory.json")
 
 
 def _agents():
-    # a fresh set of agents per match (they keep per-hand state), sharing the loaded strategies
-    return load_agents(search=True, seed=int(time.time() * 1000) % 2**31)
+    # a fresh set of agents per match (they keep per-hand state), sharing the loaded strategies.
+    # No river search: it can take seconds a move against Chipzen's 5 second limit, and every
+    # arena, red team and field result was measured without it.
+    return load_agents(search=SEARCH, seed=int(time.time() * 1000) % 2**31)
 
 
 def _warm_up():

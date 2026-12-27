@@ -368,6 +368,8 @@ FOLD_PRIOR = (0.35, 2.0)       # folding to our bet or raise
 RERAISE_PRIOR = (0.2, 2.0)     # raising back when we bet or raise
 SHOVER_PRIOR = (0.5, 2.0)      # once an opponent is known to shove or never fold
 JAM_SHARE = 0.6                # a bet that commits this share of the remaining stack counts as a shove
+STATION_FOLD = 0.15            # a station folds to at most this share of bets
+STATION_RERAISE = 0.25         # and raises back at most this share (Chipzen field data: 0.1 and 0.15 missed two of its stations)
 POT_PRIORS = {"small": (0.5, 2.0), "medium": (0.65, 2.0), "big": (0.8, 2.0)}
 
 
@@ -440,7 +442,7 @@ class OpponentModel:
                 return "jam"
         if self.vs_bet[2] >= 3 and self.reraise_rate() >= 0.65 and self.fold_rate() <= 0.2:
             return "maniac"
-        if self.vs_bet[2] >= 5 and self.reraise_rate() <= 0.15 and self.fold_rate() <= 0.1:
+        if self.vs_bet[2] >= 5 and self.reraise_rate() <= STATION_RERAISE and self.fold_rate() <= STATION_FOLD:
             return "station"
         return None
 

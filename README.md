@@ -27,6 +27,7 @@ You can also play the bot in a browser: open `docs/index.html`, or turn on GitHu
 | Arena bot vs an always-all-in bot | wins 67.5% of elimination matches (best possible 68.9%), the plain blueprint 47.2% |
 | Red team: 9 targeted attacks, a fuzzer and 60 random attackers | none beats the arena bot after fixing the five holes they found (worst was 11% before) |
 | Opponent memory across a season | about +3 points of match wins against steady opponents, no measurable loss to bots that switch style to abuse it |
+| Arena bot vs clones of the 11 Chipzen house bots | beats all 11, 75.3% of matches on average, 60% against the field's best |
 | Exploitability lower bound (Local Best Response) | 1,209 mbb/hand over 32,000 hands, Slumbot 2016 measured 4,020 the same way |
 
 ## 1. Solving
@@ -429,6 +430,44 @@ pip install -e ".[arena]"
 chipzen run-external chipzen_bot.py      # bot id and token go in chipzen.toml, which git ignores
 ```
 
+### Against the real Chipzen field
+
+Everything above was tested against bots I wrote. Chipzen published 248,000 hands between its 11 house bots, with every hole card shown ([Kaggle](https://www.kaggle.com/datasets/daveatchipzen/llm-poker-bots-248k-holdem-hands)), so the field itself can be rebuilt. `poker_cfr/holdem/field.py` replays every hand and records each action with its spot (position, what the bot faced, bet size, stack depth) and how strong the hand was (preflop rank, or equity against a random hand after the flop). Each bot becomes a table of what it does in each spot with each strength of hand, plus the raise sizes it uses. Where the data is thin, it backs off to coarser spots.
+
+The data also shows Chipzen's real format: 10,000 chip stacks, 50/100 blinds going up every 20 hands, and a median match of about 19 hands. The simulator now plays that format.
+
+**The clones are faithful.** On the 12 most played pairings, clone-vs-clone results match the real head-to-head results with a correlation of 0.99 and a mean error of 3.7 points (Agent 02 vs Agent 08: real 81%, clones 79%. Agent 06 vs Agent 09: real 23%, clones 21%).
+
+**Results**, 300 matches against each clone (`results/arena_field.md`):
+
+| opponent | its real win rate | arena bot wins | plain blueprint wins |
+|---|---|---|---|
+| Agent 01 | 23% | **83.0%** | 78.7% |
+| Agent 02 | 77% | **60.3%** | 50.0% |
+| Agent 03 | 69% | **65.7%** | 57.0% |
+| Agent 04 | 19% | **88.3%** | 78.0% |
+| Agent 05 | 64% | **75.0%** | 56.0% |
+| Agent 06 | 19% | **79.7%** | 68.3% |
+| Agent 07 | 0% | **99.7%** | 100.0% |
+| Agent 08 | 53% | **80.7%** | 65.3% |
+| Agent 09 | 63% | **59.3%** | 45.3% |
+| Agent 10 | 56% | **72.7%** | 54.7% |
+| Agent 11 | 66% | **64.3%** | 65.7% |
+
+It beats every bot in the field, including Agent 02, the strongest one, which the plain blueprint only breaks even against. Over the other ten bots it averages 76.8%, against Agent 02's 77.9% over the same ten. So it is about as good as the field's best at beating the weak bots, and better head to head.
+
+What the field found:
+
+- **A leak (fixed).** Agents 01 and 06 almost never fold, but they fold or raise back slightly more than the calling station test allowed (fold at most 10%, re-raise at most 15%), so the bot kept bluffing them for most of the match. Loosening the test to 15% and 25% took Agent 06 from 78% to 84% and Agent 01 from 85% to 89% in a 300 match test, and the field average from 73.4% to 75.3%. After the change the whole red team and the arena eval were rerun and nothing moved beyond noise: the fake station attack, which this could have opened up, still wins only 14.7%, and the best of 60 new random attackers wins 47.3%.
+- **An idea that didn't work.** Agent 11 folds to 73% of preflop raises, so raising every hand on the button and raising its limps looked free. It wasn't: it folds the junk and plays back with real hands, and the steal tested flat to slightly worse (65% to 63% over 300 matches). It isn't in the bot.
+
+Agents 02 and 09 are the hardest: both bet often after the flop and seldom fold, and against them the edge is about 10 points.
+
+```bash
+python arena_field.py --matches 300 --plain      # clones are in models/field_clones.json.gz
+python arena_field.py --refit                    # rebuild them from the Kaggle files in data/chipzen/
+```
+
 ### Limitations
 
 - The exploitability number above is only a lower bound and only covers turn and river leaks.
@@ -474,8 +513,9 @@ python holdem_build_preflop.py                            # preflop all-in equit
 python arena_eval.py --matches 400                        # elimination matches against arena-style bots
 python arena_redteam.py                                   # attack the arena bot, about 20 minutes
 python arena_season.py --seasons 60                       # opponent memory across seasons
+python arena_field.py --matches 300 --plain               # against clones of the Chipzen field, about 15 minutes
 chipzen run-external chipzen_bot.py                       # play on Chipzen (bot id and token in chipzen.toml)
-pytest -q                                                 # 97 tests
+pytest -q                                                 # 102 tests
 ```
 
 Pretrained strategies for all four games are in `strategies/`. Leduc-13 reaches 9.5e-05 exploitability after 2,000 CFR+ iterations (20 seconds). Tests run on every push through GitHub Actions.
@@ -510,14 +550,16 @@ poker_cfr/
     arena_sim.py     local dealer that speaks Chipzen's protocol, plus arena-style opponents
     redteam.py       attackers built to beat the arena bot, plus a parametrized attacker family
     memory.py        remembers opponents between matches, capped and checked so it can't be abused
+    field.py         clones of the Chipzen house bots, fitted from their published hand histories
 train.py  evaluate.py  play.py  benchmark.py  benchmark_sampling.py  exploit_demo.py  modeling_demo.py  build_web.py
-holdem_build_pool.py  holdem_build_hist.py  holdem_train.py  holdem_eval.py  holdem_search_eval.py  holdem_play.py  holdem_slumbot.py  holdem_lbr.py  holdem_build_preflop.py  arena_eval.py  arena_redteam.py  arena_season.py  chipzen_bot.py
+holdem_build_pool.py  holdem_build_hist.py  holdem_train.py  holdem_eval.py  holdem_search_eval.py  holdem_play.py  holdem_slumbot.py  holdem_lbr.py  holdem_build_preflop.py  arena_eval.py  arena_redteam.py  arena_season.py  arena_field.py  chipzen_bot.py
 models/holdem_bot.npz        the trained hold'em strategy (equity buckets, default)
 models/holdem_bot_dist.npz   the histogram-bucket version
 models/holdem_bot_{100,50,25}bb.npz   blueprints for shallower stacks
 models/preflop_equity.npz    169 x 169 preflop all-in equities
+models/field_clones.json.gz  the 11 Chipzen field clones
 docs/                browser game (GitHub Pages ready)
-tests/               97 tests, checked against independent known values
+tests/               102 tests, checked against independent known values
 ```
 
 ## What's next
@@ -527,8 +569,9 @@ tests/               97 tests, checked against independent known values
 - **Sharper histogram buckets**: exact river strength per runout and 100+ buckets, then rerun the head to head.
 - **Make turn search pay off**: the same river menu inside the turn solve as in the river search, then safe re-solving so the turn plan and the river play agree.
 - **Safe re-solving**: Libratus' gadget so search can never make the bot more exploitable than the blueprint.
-- **A Chipzen season record**, to see how the bot does against a real field rather than the bots in `arena_sim.py`.
-- **A broader opponent model**: the arena bot adapts to shovers, maniacs and calling stations. Against everyone else it plays the blueprint, even opponents that fold far too much or never bluff.
+- **A Chipzen season record**, to check the cloned field against the live one.
+- **Agents 02 and 09**, the two bots it beats by the least: both bet a lot after the flop and seldom fold.
+- **A broader opponent model**: the arena bot adapts to shovers, maniacs and calling stations. Against everyone else it plays the blueprint, even opponents that fold far too much or never bluff (a simple steal against Agent 11's folding didn't pay, so this needs hand-strength-aware modeling).
 - **A learning attacker**: the red team's attackers follow fixed rules. One that adapts during the match would be a harder test.
 
 ## References

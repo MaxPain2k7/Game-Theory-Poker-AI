@@ -13,22 +13,28 @@ folder:
 
 chipzen.toml is in .gitignore so the token never ends up on GitHub.
 
-Every match gets a fresh GameTheoryBot, so what it learns about one opponent
-stays in that match. The blueprints and the preflop table load once, when this
-file is imported, and the compiled code is warmed up before the first match so
-no early decision runs into the clock.
+Every match gets a fresh GameTheoryBot. What it learns about an opponent is
+saved when the match ends, keyed by the opponent's name, to
+opponent_memory.json next to this file (CHIPZEN_MEMORY overrides the path), so a
+rematch starts already knowing what that bot did last time. The blueprints and
+the preflop table load once, when this file is imported, and the compiled code
+is warmed up before the first match so no early decision runs into the clock.
 """
 
 from __future__ import annotations
 
+import os
 import time
+from pathlib import Path
 
 from chipzen import Action, Bot, GameState
 
 from poker_cfr.holdem.allin import PreflopTable
 from poker_cfr.holdem.arena import ArenaPlayer, load_agents
+from poker_cfr.holdem.memory import OpponentMemory
 
 TABLE = PreflopTable.load()
+MEMORY = OpponentMemory(os.environ.get("CHIPZEN_MEMORY") or Path(__file__).resolve().parent / "opponent_memory.json")
 
 
 def _agents():
@@ -48,12 +54,27 @@ class GameTheoryBot(Bot):
     def __init__(self):
         self.player = ArenaPlayer(_agents(), TABLE, seed=int(time.time() * 1000) % 2**31)
         self.dealer = 0
+        self.opponent = None
 
     def on_match_start(self, match_info: dict) -> None:
         seat = match_info.get("your_seat")
         if seat is None:
             seat = next((s["seat"] for s in match_info.get("seats", []) if s.get("is_self")), 0)
+        others = [s for s in match_info.get("seats", []) if not s.get("is_self")]
+        if len(others) == 1:
+            self.opponent = str(others[0].get("display_name") or others[0].get("participant_id") or "") or None
+        try:
+            self.player.set_prior(MEMORY.prior(self.opponent) if self.opponent else None)
+        except Exception:
+            self.player.set_prior(None)
         self.player.match_start(match_info.get("game_config", {}), int(seat))
+
+    def on_match_end(self, results: dict) -> None:
+        if self.opponent:
+            try:
+                MEMORY.update(self.opponent, self.player.this_match)
+            except OSError:
+                pass                    # memory is a bonus: never let a disk problem break a match
 
     def on_reconnected(self, message: dict) -> None:
         seat = message.get("your_seat")
@@ -63,8 +84,11 @@ class GameTheoryBot(Bot):
 
     def on_round_start(self, message: dict) -> None:
         state = message.get("state", {}) or {}
-        self.dealer = int(state.get("dealer_seat", 0))
-        self.player.round_start(state)
+        try:
+            self.dealer = int(state.get("dealer_seat", 0))
+            self.player.round_start(state)
+        except Exception:               # a bad frame must not take the bot down: decide() copes
+            pass
 
     def on_round_result(self, message: dict) -> None:
         self.player.round_result(message.get("result", {}) or {})

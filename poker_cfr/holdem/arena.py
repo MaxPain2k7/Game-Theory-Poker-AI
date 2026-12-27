@@ -73,7 +73,7 @@ class Hand:
 
 class ArenaPlayer:
     def __init__(self, agents: dict, table: PreflopTable, seed: int = 0, shover_defense: bool = True,
-                 match_value: bool = True):
+                 match_value: bool = True, prior: OpponentModel | None = None):
         """agents: {depth in big blinds: agent with new_hand() and act(state, seat)}.
         shover_defense=False plays the blueprint everywhere (for comparisons)."""
         self.agents = agents
@@ -81,7 +81,9 @@ class ArenaPlayer:
         self.rng = np.random.default_rng(seed)
         self.defense = shover_defense
         self.use_match_value = match_value
-        self.model = OpponentModel()          # finished hands
+        self.model = copy.deepcopy(prior) if prior is not None else OpponentModel()   # memory + finished hands
+        self.this_match = OpponentModel()     # finished hands of this match only, for the memory
+        self.prior = prior                    # the remembered part, until this match contradicts it
         self.live = self.model                # plus the hand in progress, while deciding
         self.me = 0
         self.hand: Hand | None = None
@@ -89,6 +91,12 @@ class ArenaPlayer:
         self.stats = {"blueprint": 0, "push_fold": 0, "match_value": 0, "exploit_call": 0, "station": 0, "fallback": 0}
 
     # ---- match and hand events
+    def set_prior(self, prior: OpponentModel | None):
+        """Start from what past matches showed about this opponent."""
+        self.model = copy.deepcopy(prior) if prior is not None else OpponentModel()
+        self.this_match = OpponentModel()
+        self.prior = prior
+
     def match_start(self, game_config: dict, your_seat: int):
         self.config = dict(game_config or {})
         self.me = int(your_seat)
@@ -104,7 +112,13 @@ class ArenaPlayer:
             a.new_hand()
 
     def round_result(self, result: dict):
-        """Learn from the finished hand."""
+        """Learn from the finished hand. Like decide, it never lets an error escape."""
+        try:
+            self._round_result(result)
+        except Exception:
+            self.stats["error"] = self.stats.get("error", 0) + 1
+
+    def _round_result(self, result: dict):
         if self.hand is None:
             return
         try:
@@ -115,7 +129,40 @@ class ArenaPlayer:
             return
         state, pairs, eff = replay
         opp_e = 1 - self._hero_engine_seat()
-        self.model.record_hand(describe(pairs, state.stack), opp_e)
+        moves = describe(pairs, state.stack)
+        self.model.record_hand(moves, opp_e)
+        self.this_match.record_hand(moves, opp_e)
+        self._check_prior()
+
+    def _check_prior(self):
+        """Drop the remembered prior once this match says the opponent has changed.
+
+        For each rate the modes are built on (preflop shoves, re-raises and folds when
+        facing a raise, calls when shoved on), it asks how likely this match's counts
+        would be if the opponent still had the remembered rate. If any is below 2%,
+        the opponent is judged on this match alone. A bot that shoved every hand last
+        match and hasn't shoved in two hands now fails at once; a 30% shover that
+        hasn't shoved in three hands is nothing unusual and keeps its prior."""
+        if self.prior is None:
+            return
+        old, new = self.prior, self.this_match
+        pre = ("open", "vs_limp", "vs_raise")
+        tests = [
+            (sum(old.spots[k]["jam"] for k in pre), sum(old.spots[k]["n"] for k in pre),
+             sum(new.spots[k]["jam"] for k in pre), sum(new.spots[k]["n"] for k in pre)),
+            (old.vs_bet[1], old.vs_bet[2], new.vs_bet[1], new.vs_bet[2]),
+            (old.vs_bet[0], old.vs_bet[2], new.vs_bet[0], new.vs_bet[2]),
+            (old.vs_jam[0], old.vs_jam[1], new.vs_jam[0], new.vs_jam[1]),
+        ]
+        for k0, n0, k1, n1 in tests:
+            if n0 < 3 or n1 < 1:
+                continue
+            rate = (k0 + 0.5) / (n0 + 1.0)
+            if _two_sided_binomial(int(round(k1)), int(round(n1)), rate) < 0.02:
+                self.model = copy.deepcopy(new)
+                self.prior = None
+                self.stats["prior_dropped"] = self.stats.get("prior_dropped", 0) + 1
+                return
 
     # ---- the hand on the bot's own engine
     def _hero_engine_seat(self):
@@ -519,6 +566,15 @@ class ArenaPlayer:
         if "raise" in valid:
             return ("raise", int(s.get("max_raise", 0)))
         return ArenaPlayer._call(valid)
+
+
+def _two_sided_binomial(k, n, p):
+    """Chance of a count at least as far from n*p as k is, for Binomial(n, p)."""
+    from math import lgamma, log, log1p
+    p = min(max(p, 1e-6), 1 - 1e-6)
+    probs = np.exp([lgamma(n + 1) - lgamma(i + 1) - lgamma(n - i + 1) + i * log(p) + (n - i) * log1p(-p)
+                    for i in range(n + 1)])
+    return float(min(1.0, probs[probs <= probs[k] * (1 + 1e-9)].sum()))
 
 
 def _snapshot(state):

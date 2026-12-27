@@ -272,13 +272,15 @@ class RandomPlayer(SimplePlayer):
 class SDKSeat:
     """Drives a chipzen.Bot through the SDK's own message parsing and hooks."""
 
-    def __init__(self, bot):
+    def __init__(self, bot, opponent_name="opponent"):
         self.bot = bot
+        self.opponent_name = opponent_name
 
     def match_start(self, config, seat):
         self.seat = seat
         self.bot.on_match_start({"type": "match_start", "game_config": config, "your_seat": seat,
-                                 "seats": [{"seat": 0, "is_self": seat == 0}, {"seat": 1, "is_self": seat == 1}]})
+                                 "seats": [{"seat": i, "is_self": seat == i, "display_name": "me" if seat == i else
+                                            self.opponent_name, "participant_id": f"p_{i}"} for i in (0, 1)]})
 
     def round_start(self, state):
         self.dealer = state["dealer_seat"]
@@ -292,3 +294,6 @@ class SDKSeat:
 
     def round_result(self, result):
         self.bot.on_round_result({"type": "round_result", "round_id": "r", "result": result})
+
+    def match_end(self):
+        self.bot.on_match_end({"type": "match_end"})

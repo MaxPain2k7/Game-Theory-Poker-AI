@@ -26,6 +26,7 @@ You can also play the bot in a browser: open `docs/index.html`, or turn on GitHu
 | No-limit hold'em bot vs Slumbot | -1.8 bb/100 over 18,000 hands (95% CI -24.6 to +21.1) |
 | Arena bot vs an always-all-in bot | wins 67.5% of elimination matches (best possible 68.9%), the plain blueprint 47.2% |
 | Red team: 9 targeted attacks, a fuzzer and 60 random attackers | none beats the arena bot after fixing the five holes they found (worst was 11% before) |
+| Opponent memory across a season | about +3 points of match wins against steady opponents, no measurable loss to bots that switch style to abuse it |
 | Exploitability lower bound (Local Best Response) | 1,209 mbb/hand over 32,000 hands, Slumbot 2016 measured 4,020 the same way |
 
 ## 1. Solving
@@ -386,6 +387,31 @@ None of them beats it. The closest are the learning exploiter and the rational m
 
 This doesn't make it unbeatable. The strongest opponent here is still the plain blueprint, which loses only 56% of matches to it. A stronger equilibrium bot, or a learning bot smarter than this one, is a different test.
 
+### Remembering opponents across a season
+
+A season plays the same bots again and again. Every match used to start from nothing: the first hands, before the bot has seen what it's facing, are where most of its losses to shovers come from. Chipzen tells each bot its opponent's name at the start of a match, so `poker_cfr/holdem/memory.py` keeps what each opponent did, saves it when a match ends (`opponent_memory.json`, which git ignores) and hands the next match against that name a head start.
+
+Memory is also something an attacker can aim at: play like a shover for a few matches to train it, then switch. Three things keep that cheap:
+- **Capped:** a remembered prior counts for at most 12 chances per kind of spot, so a few hands of new behaviour outweigh it.
+- **Fading:** every finished match halves the weight of everything before it.
+- **Checked:** after every hand, a binomial test asks how likely this match's counts would be if the opponent still played the remembered way. Below 2%, the memory is dropped for the match. A bot that shoved every hand before and hasn't shoved in two hands now fails at once. A 30% shover that hasn't shoved in three hands is normal and keeps its prior.
+
+150 seasons of 6 matches against each opponent (`arena_season.py`, `results/arena_season.md`), counting from the second match on, or after the switch:
+
+| opponent | without memory | with memory | difference |
+|---|---|---|---|
+| always all-in | 67.3% | 68.8% | +1.5% |
+| raises the pot every time | 59.3% | **65.3%** | +6.0% |
+| shoves its best 30% | 70.8% | 73.1% | +2.3% |
+| escalation trap | 59.5% | 62.3% | +2.8% |
+| learning exploiter | 60.9% | 62.7% | +1.7% |
+| always all-in for 3 matches, then a tight rule bot | 61.1% | 60.7% | -0.4% |
+| always all-in for 3 matches, then only its best 8% | 90.4% | 88.4% | -2.0% |
+
+Each row is within its own noise (about +/- 5%), but all five steady opponents moved the same way: about +3 points pooled over 3,750 matches. The two switch attacks, built to turn the memory against the bot, did nothing measurable. The first version, without the check, lost about 4 points to each switch attack, which is why the check is there.
+
+Building this turned up one more real bug: `round_result` had no error guard, so an exception there (an overflow in the first version of the check, in a long match) would have crashed the bot mid-match. Every event hook now has one.
+
 Playing it on Chipzen:
 
 ```bash
@@ -437,8 +463,9 @@ python holdem_train.py --minutes 60 --stack-bb 100        # blueprints for shall
 python holdem_build_preflop.py                            # preflop all-in equity table, about a minute
 python arena_eval.py --matches 400                        # elimination matches against arena-style bots
 python arena_redteam.py                                   # attack the arena bot, about 20 minutes
+python arena_season.py --seasons 60                       # opponent memory across seasons
 chipzen run-external chipzen_bot.py                       # play on Chipzen (bot id and token in chipzen.toml)
-pytest -q                                                 # 88 tests
+pytest -q                                                 # 95 tests
 ```
 
 Pretrained strategies for all four games are in `strategies/`. Leduc-13 reaches 9.5e-05 exploitability after 2,000 CFR+ iterations (20 seconds). Tests run on every push through GitHub Actions.
@@ -472,14 +499,15 @@ poker_cfr/
     arena.py         plays arena matches: any blinds and stacks, picks a blueprint by depth, shove defense
     arena_sim.py     local dealer that speaks Chipzen's protocol, plus arena-style opponents
     redteam.py       attackers built to beat the arena bot, plus a parametrized attacker family
+    memory.py        remembers opponents between matches, capped and checked so it can't be abused
 train.py  evaluate.py  play.py  benchmark.py  benchmark_sampling.py  exploit_demo.py  modeling_demo.py  build_web.py
-holdem_build_pool.py  holdem_build_hist.py  holdem_train.py  holdem_eval.py  holdem_search_eval.py  holdem_play.py  holdem_slumbot.py  holdem_lbr.py  holdem_build_preflop.py  arena_eval.py  arena_redteam.py  chipzen_bot.py
+holdem_build_pool.py  holdem_build_hist.py  holdem_train.py  holdem_eval.py  holdem_search_eval.py  holdem_play.py  holdem_slumbot.py  holdem_lbr.py  holdem_build_preflop.py  arena_eval.py  arena_redteam.py  arena_season.py  chipzen_bot.py
 models/holdem_bot.npz        the trained hold'em strategy (equity buckets, default)
 models/holdem_bot_dist.npz   the histogram-bucket version
 models/holdem_bot_{100,50,25}bb.npz   blueprints for shallower stacks
 models/preflop_equity.npz    169 x 169 preflop all-in equities
 docs/                browser game (GitHub Pages ready)
-tests/               88 tests, checked against independent known values
+tests/               95 tests, checked against independent known values
 ```
 
 ## What's next

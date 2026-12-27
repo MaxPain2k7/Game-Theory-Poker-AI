@@ -134,14 +134,22 @@ def test_arena_player_plays_legal_moves_at_any_blinds(table, stack, sb, bb):
 
 @needs_bot
 @needs_table
-def test_chipzen_sdk_bot_plays_through_the_sdk():
+def test_chipzen_sdk_bot_plays_through_the_sdk(tmp_path):
     pytest.importorskip("chipzen")
     import importlib.util
     from poker_cfr.holdem.arena_sim import SDKSeat
     spec = importlib.util.spec_from_file_location("chipzen_bot", Path(__file__).resolve().parent.parent / "chipzen_bot.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    from poker_cfr.holdem.memory import OpponentMemory
+    mod.MEMORY = OpponentMemory(tmp_path / "memory.json")
     bot = mod.GameTheoryBot()
-    winner, hands = Dealer([SDKSeat(bot), RandomPlayer(5)], stack=2_000, sb=10, bb=20, hand_cap=60, seed=9).play()
+    seat = SDKSeat(bot, opponent_name="RandomBot")
+    winner, hands = Dealer([seat, RandomPlayer(5)], stack=2_000, sb=10, bb=20, hand_cap=60, seed=9).play()
     assert winner in (0, 1)
     assert bot.player.stats["fallback"] == 0
+    seat.match_end()
+    assert OpponentMemory(tmp_path / "memory.json").matches("RandomBot") == 1
+    again = mod.GameTheoryBot()
+    SDKSeat(again, opponent_name="RandomBot").match_start({}, 0)
+    assert again.player.prior is not None          # the rematch starts from the memory

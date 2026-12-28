@@ -28,6 +28,7 @@ def main():
     ap.add_argument("--deals", type=int, default=3000)
     ap.add_argument("--iters", type=int, default=200)
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--stack-bb", type=int, default=None, help="stack depth; default the bot file's own")
     ap.add_argument("--turn-iters", type=int, default=200)
     ap.add_argument("--turn-cards", type=int, default=4)
     args = ap.parse_args()
@@ -42,7 +43,8 @@ def main():
     villain = {"blueprint": lambda: CFRAgent.from_file(args.bot), "equity": EquityBot,
                "station": CallingStation, "maniac": Maniac}[args.opponent]()
     start = time.time()
-    res = paired_comparison(new, base, villain, args.deals, seed=args.seed, progress=250)
+    res = paired_comparison(new, base, villain, args.deals, seed=args.seed, progress=250,
+                           stack=None if args.stack_bb is None else args.stack_bb * 100)
     lo, hi = res.ci95
     label = "river search minus blueprint" if args.mode == "river" else "turn search minus river search"
     line = (f"{label} vs {args.opponent}: {res.bb100:+.1f} bb/100 (95% CI {lo:+.1f} to {hi:+.1f}), "

@@ -217,8 +217,10 @@ class RiverSubgame:
             return c[1 - trav] * comp
         return showdown_values(self.rank, COMBOS, opp_reach, self.order, float(min(c)))
 
-    def solve(self, ranges, iters=300):
-        """ranges: (2, 1326) reach weights for seat 0 and seat 1 at this spot."""
+    def solve(self, ranges, iters=300, deadline=None):
+        """ranges: (2, 1326) reach weights for seat 0 and seat 1 at this spot. With a
+        deadline (a time.time() value) it stops early once the time is up, after at least
+        10 iterations, and keeps the average strategy found so far."""
         n = len(COMBOS)
         valid = self.valid.astype(float)
         r = [ranges[0] * valid, ranges[1] * valid]
@@ -229,9 +231,13 @@ class RiverSubgame:
                 k = len(node["actions"])
                 self.regret[i] = np.zeros((k, n))
                 self.avg[i] = np.zeros((k, n))
+        self.iterations = 0
         for t in range(1, iters + 1):
             for trav in (0, 1):
                 self._walk(0, trav, r[trav], r[1 - trav], t)
+            self.iterations = t
+            if deadline is not None and t >= 10 and t % 5 == 0 and time.time() > deadline:
+                break
         return self
 
     def _sigma(self, i):
@@ -312,13 +318,20 @@ class RiverSubgame:
 
 # ---- the searching bot
 
+SLOW_SECONDS = 2.5          # a search taking longer than this counts as a strike against the clock
+SLOW_STRIKES = 3            # after this many strikes, search is switched off for the rest of the session
+_SLOW = {"count": 0, "off": False}
+
+
 class SearchAgent(CFRAgent):
     """Blueprint play preflop, flop and turn, real-time search on the river."""
     name = "CFR bot + river search"
 
-    def __init__(self, *args, iters: int = 200, range_samples: int = 150, **kw):
+    def __init__(self, *args, iters: int = 200, range_samples: int = 150, time_budget: float = 1.5, **kw):
         super().__init__(*args, **kw)
         self.iters = iters
+        self.time_budget = time_budget      # seconds a search may take before it plays what it has
+        self.cut_short = 0
         self.range_samples = range_samples
         self.searches = 0
         self.search_seconds = 0.0
@@ -372,22 +385,28 @@ class SearchAgent(CFRAgent):
 
     # ---- acting
     def act(self, state, seat):
-        if state.street != 3:
+        if state.street != 3 or _SLOW["off"]:
             return super().act(state, seat)
         return self._search_act(state, seat, self._solve_river)
 
     def _solve_river(self, spot, board, ranges):
-        game = RiverSubgame(spot, board).solve(ranges, self.iters)
+        deadline = self._started + self.time_budget if self.time_budget else None
+        game = RiverSubgame(spot, board).solve(ranges, self.iters, deadline=deadline)
+        if game.iterations < self.iters:
+            self.cut_short += 1
         return game.root_strategy_all(), game.nodes[0]["actions"]
 
     def _search_act(self, state, seat, solver):
         """Solve from the current spot with `solver` and play the result. Falls back to the
         blueprint when the hand can't be mapped onto the tree or a range comes out empty."""
-        start = time.time()
+        start = self._started = time.time()
         path = self._path(state)
         if path is None:
             return CFRAgent.act(self, state, seat)
         r = self.ranges(state, path)
+        if self.time_budget and time.time() - start > self.time_budget:
+            self.cut_short += 1                     # ranges alone used the budget: don't start a solve
+            return CFRAgent.act(self, state, seat)
         me = combo_index(*state.hole[seat])
         if r[seat, me] <= 0 or r[1 - seat].sum() <= 0:
             # the blueprint says this line was impossible for one of us: no sensible range to solve with
@@ -401,7 +420,12 @@ class SearchAgent(CFRAgent):
         self.override[len(state.actions)] = strat[k]
         self.decisions += 1
         self.searches += 1
-        self.search_seconds += time.time() - start
+        took = time.time() - start
+        self.search_seconds += took
+        if took > SLOW_SECONDS:
+            _SLOW["count"] += 1
+            if _SLOW["count"] >= SLOW_STRIKES:
+                _SLOW["off"] = True                 # this machine is too slow for search: blueprint from now on
         kind, _, raise_to = acts[k]
         if kind == FOLD:
             token = "f" if state.to_call() > 0 else "k"

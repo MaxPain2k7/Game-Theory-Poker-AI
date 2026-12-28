@@ -59,7 +59,7 @@ def _sync(seed, agents):
             a.rng = np.random.default_rng(seed * 7 + 1)
 
 
-def paired_comparison(new, base, villain, deals: int, seed: int = 0, progress=None) -> MatchResult:
+def paired_comparison(new, base, villain, deals: int, seed: int = 0, progress=None, stack=None) -> MatchResult:
     """How much better `new` does than `base` against the same opponent, in bb/100.
 
     Every hand is played twice with identical cards and identical random numbers:
@@ -83,10 +83,11 @@ def paired_comparison(new, base, villain, deals: int, seed: int = 0, progress=No
                 results = []
                 for hero in (base, new):
                     _sync(hand_seed, (hero, villain))
+                    kw = {} if stack is None else {"stack": stack}
                     if hero_seat == 0:
-                        results.append(play_hand(hero, villain, c).payoff())
+                        results.append(play_hand(hero, villain, c, **kw).payoff())
                     else:
-                        results.append(-play_hand(villain, hero, c).payoff())
+                        results.append(-play_hand(villain, hero, c, **kw).payoff())
                 total += results[1] - results[0]
         diffs[d] = total / 4.0
         if progress and (d + 1) % progress == 0:

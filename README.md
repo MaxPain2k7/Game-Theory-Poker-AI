@@ -459,6 +459,22 @@ In simulation against a copy of G5 built from its live stats, with its showdown 
 
 Two other fixes were tested and dropped: raising instead of limping against a bot that raises 73% of limps (60.3% to 60.0%), and raising the better half while folding the rest (57.7%).
 
+### River search on Chipzen
+
+River search re-solves every river decision for the exact bets that were made, so a bet size the blueprint never trained on can't push it into a bad mapped spot. It used to be off for Chipzen because a search could take several seconds against the 5 second turn clock. Now each search stops at 1.5 seconds and plays the best strategy found so far, skips solving if building the ranges already used the budget, and if three searches ever take over 2.5 seconds the bot switches search off for the rest of the session. The warm-up before the first match now also plays hands to the river, so the solver is compiled before the clock matters.
+
+| test | search off | search on |
+|---|---|---|
+| paired hands at 100bb vs the 100bb blueprint, 8,000 hands | | **+20.7 bb/100** (95% CI +0.7 to +40.7) |
+| paired hands at 100bb vs an always-betting maniac, 8,000 hands | | +38.4 bb/100 (CI -4.5 to +81.2) |
+| arena matches vs the LBR attacker, 150 | 66.0% | 71.3% |
+| arena matches vs a G5PokerBot copy, 150 | 51.3% | 58.7% |
+| arena matches vs Agent 02, 150 | 57.3% | 59.3% |
+| SDK path vs Agent 02, 40 | 60.0% | 67.5% |
+| arena matches vs the fold exploiter, 150 | 60.0% | 57.3% |
+
+Moves stayed fast: median 0.7 seconds on the river, slowest 1.6. `CHIPZEN_SEARCH=0` turns it off.
+
 ### Against the real Chipzen field
 
 Everything above was tested against bots I wrote. Chipzen published 248,000 hands between its 11 house bots, with every hole card shown ([Kaggle](https://www.kaggle.com/datasets/daveatchipzen/llm-poker-bots-248k-holdem-hands)), so the field itself can be rebuilt. `poker_cfr/holdem/field.py` replays every hand and records each action with its spot (position, what the bot faced, bet size, stack depth) and how strong the hand was (preflop rank, or equity against a random hand after the flop). Each bot becomes a table of what it does in each spot with each strength of hand, plus the raise sizes it uses. Where the data is thin, it backs off to coarser spots.

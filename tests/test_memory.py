@@ -77,3 +77,13 @@ def test_arena_player_drops_a_contradicted_prior_and_survives_garbage():
     assert p.stats.get("prior_dropped") == 1 and p.model.mode() != "jam"
     p.round_result({"action_history": [{"seat": 7, "action": "explode"}]})   # nonsense: ignored
     p.round_result(None)
+
+
+def test_river_showdowns_survive_memory():
+    from poker_cfr.holdem.allin import OpponentModel
+    from poker_cfr.holdem.memory import from_dict, to_dict
+    m = OpponentModel()
+    m.river_shown = [8, 15]
+    back = from_dict(to_dict(m))
+    assert back.river_shown == [8, 15]
+    assert 0.45 < back.weak_river_share() < 0.55

@@ -29,7 +29,8 @@ DECAY = 0.5         # weight left on older matches after each new one
 
 def to_dict(m: OpponentModel) -> dict:
     return {"spots": {k: dict(v) for k, v in m.spots.items()}, "vs_jam": list(m.vs_jam),
-            "vs_bet": list(m.vs_bet), "vs_jam_pot": {k: list(v) for k, v in m.vs_jam_pot.items()}}
+            "vs_bet": list(m.vs_bet), "vs_jam_pot": {k: list(v) for k, v in m.vs_jam_pot.items()},
+            "river_shown": list(m.river_shown)}
 
 
 def from_dict(d: dict) -> OpponentModel:
@@ -37,7 +38,7 @@ def from_dict(d: dict) -> OpponentModel:
     for k, v in d.get("spots", {}).items():
         if k in m.spots:
             m.spots[k].update({x: float(v.get(x, 0)) for x in ("jam", "raise", "fold", "n")})
-    for name in ("vs_jam", "vs_bet"):
+    for name in ("vs_jam", "vs_bet", "river_shown"):
         if name in d and len(d[name]) == len(getattr(m, name)):
             setattr(m, name, [float(x) for x in d[name]])
     for k, v in d.get("vs_jam_pot", {}).items():
@@ -63,6 +64,7 @@ def capped(m: OpponentModel, cap=CAP) -> OpponentModel:
     out.vs_jam = _scale_group(list(m.vs_jam), 1, cap)
     out.vs_bet = _scale_group(list(m.vs_bet), 2, cap)
     out.vs_jam_pot = {k: _scale_group(list(v), 1, cap) for k, v in m.vs_jam_pot.items()}
+    out.river_shown = _scale_group(list(m.river_shown), 1, cap)
     return out
 
 
@@ -74,6 +76,7 @@ def merged(old: OpponentModel, new: OpponentModel, decay=DECAY) -> OpponentModel
     out.vs_jam = [decay * a + b for a, b in zip(old.vs_jam, new.vs_jam)]
     out.vs_bet = [decay * a + b for a, b in zip(old.vs_bet, new.vs_bet)]
     out.vs_jam_pot = {k: [decay * a + b for a, b in zip(old.vs_jam_pot[k], new.vs_jam_pot[k])] for k in out.vs_jam_pot}
+    out.river_shown = [decay * a + b for a, b in zip(old.river_shown, new.river_shown)]
     return out
 
 

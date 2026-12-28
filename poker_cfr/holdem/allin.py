@@ -399,6 +399,7 @@ class OpponentModel:
     vs_jam: list = field(default_factory=lambda: [0, 0])                          # [calls, chances]
     vs_bet: list = field(default_factory=lambda: [0, 0, 0])                       # [folds, raises, chances]
     vs_jam_pot: dict = field(default_factory=lambda: {k: [0, 0] for k in POT_PRIORS})   # by pot size
+    river_shown: list = field(default_factory=lambda: [0, 0])   # its river bets seen at showdown: [weak, count]
 
     def rate(self, spot):
         """Share of chances it shoved in this spot."""
@@ -423,6 +424,10 @@ class OpponentModel:
     def reraise_rate(self):
         """Share of the time it raised back when facing our bet or raise, on any street."""
         return _post(self.vs_bet[1], self.vs_bet[2], RERAISE_PRIOR)
+
+    def weak_river_share(self):
+        """Share of its river bets that were weak hands when shown down (prior: a third)."""
+        return _post(*self.river_shown, (1 / 3, 3.0))
 
     def chances(self, spot):
         return self.spots[spot]["n"]

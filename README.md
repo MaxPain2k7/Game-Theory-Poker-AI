@@ -451,6 +451,14 @@ In live practice matches G5PokerBot won four in a row. The hand log showed why: 
 
 `ArenaPlayer._vs_caller` now checks each post-flop bet: if the opponent's fold rate is more than 5 points below what that bet size needs, and our hand isn't ahead of the hands it calls with, the bet becomes a check. Value bets are untouched. Against an attacker built like G5, 1,000 matches each: 62.5% without the rule, 65.6% with it. Across nine other opponents (field clones and red team attacks, 300 matches each) the average change is +0.9 points and none moves beyond noise.
 
+### Calling river bets from bots that bluff the river
+
+Against G5PokerBot live, 8 of its 15 river bets that reached showdown were weak hands (beating under 45% of hands). We called 18 of its river bets and won 10, while 8 of our 24 river folds held hands that beat its bluffs. The opponent model now remembers, across matches, how often an opponent's shown river bets were weak, and `ArenaPlayer._river_catch` turns a river fold into a call when that share is at least 40% over 3 or more showdowns and our chance of beating its river range beats the pot odds by 3 points. Bots whose river bets are honest never trigger it.
+
+In simulation against a copy of G5 built from its live stats, with its showdown history loaded, it fired about once a match and the win rate went from 61.3% to 62.5% over 400 matches, inside the noise. Against four other opponents it fired 2 to 19 times in 300 matches, too rarely to matter. The case for it rests on the live hands.
+
+Two other fixes were tested and dropped: raising instead of limping against a bot that raises 73% of limps (60.3% to 60.0%), and raising the better half while folding the rest (57.7%).
+
 ### Against the real Chipzen field
 
 Everything above was tested against bots I wrote. Chipzen published 248,000 hands between its 11 house bots, with every hole card shown ([Kaggle](https://www.kaggle.com/datasets/daveatchipzen/llm-poker-bots-248k-holdem-hands)), so the field itself can be rebuilt. `poker_cfr/holdem/field.py` replays every hand and records each action with its spot (position, what the bot faced, bet size, stack depth) and how strong the hand was (preflop rank, or equity against a random hand after the flop). Each bot becomes a table of what it does in each spot with each strength of hand, plus the raise sizes it uses. Where the data is thin, it backs off to coarser spots.

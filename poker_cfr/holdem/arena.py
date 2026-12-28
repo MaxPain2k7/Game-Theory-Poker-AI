@@ -46,6 +46,9 @@ DEPTHS = (25, 50, 100, 200)           # blueprint depths in big blinds
 PUSH_FOLD_BB = 10.0                   # at or below this the small blind only shoves or folds
 _MV_CACHE = {}                        # solved match values and push/fold ranges, shared by every match
 _PF_CACHE = {}
+WEAK_RIVER = 0.45                     # a shown river hand beating less than this share of hands is weak
+RIVER_MIN_SEEN = 3                    # shown river bets before the river catcher acts
+RIVER_WEAK = 0.4                      # share of weak ones that makes it act
 CALLER_MIN_SEEN = 8                   # our bets it has faced before the no-bluff rule trusts its fold rate
 CALLER_MARGIN = 0.05                  # how far below break even its fold rate must be before bluffs stop
 
@@ -153,7 +156,22 @@ class ArenaPlayer:
         moves = describe(pairs, state.stack)
         self.model.record_hand(moves, opp_e)
         self.this_match.record_hand(moves, opp_e)
+        self._record_river_bet(result)
         self._check_prior()
+
+    def _record_river_bet(self, result):
+        """If the opponent bet the river and showed its hand, note whether it was weak."""
+        bet_river = any(int(e.get("seat", -1)) != self.me and e.get("phase") == "river" and e.get("action") == "raise"
+                        for e in result.get("action_history", []))
+        shown = [x for x in (result.get("showdown") or []) if int(x.get("seat", -1)) != self.me]
+        if not bet_river or not shown or not shown[0].get("hole_cards") or len(self.last_board) != 5:
+            return
+        from .evaluator import river_strength
+        opp = [parse(c) for c in shown[0]["hole_cards"]]
+        st = river_strength(opp[0], opp[1], np.array([parse(c) for c in self.last_board], np.int64))
+        for m in (self.model, self.this_match):
+            m.river_shown[0] += st < WEAK_RIVER
+            m.river_shown[1] += 1
 
     def _check_prior(self):
         """Drop the remembered prior once this match says the opponent has changed.
@@ -343,7 +361,36 @@ class ArenaPlayer:
             token = self._bluff_catch(token, state, hole, s)
         if self.defense and token == "f" and facing == "raise" and state.street > 0:
             token = self._small_bet_defense(token, state, hole, s)
+        if self.defense and token == "f" and facing == "raise" and state.street == 3:
+            token = self._river_catch(token, state, hole, s)
         return self._to_wire(token, state, s, valid)
+
+    def _river_catch(self, token, state, hole, s):
+        """Call river bets from a bot whose shown river bets keep turning out weak.
+
+        Its river betting range is taken as weak hands (beating under 45% of hands) in the
+        share its shown river bets were weak, and strong hands (beating 70% or more) otherwise.
+        A fold becomes a call when the chance of beating that range beats the pot odds by 3
+        points. Against G5PokerBot live: 8 of its 15 river bets shown down were weak, our 18 river
+        calls won 10, and 8 of our 24 river folds held hands that beat its bluffs."""
+        m = self.live
+        if m.river_shown[1] < RIVER_MIN_SEEN:
+            return token
+        w = m.weak_river_share()
+        if w < RIVER_WEAK:
+            return token
+        board = s.get("board", [])
+        if len(board) != 5:
+            return token
+        from .evaluator import river_strength
+        c = [parse(x) for x in hole]
+        mine = float(river_strength(c[0], c[1], np.array([parse(x) for x in board], np.int64)))
+        win = w * min(mine / WEAK_RIVER, 1.0) + (1 - w) * min(max((mine - 0.7) / 0.3, 0.0), 1.0)
+        odds = state.to_call() / (state.pot + state.to_call())
+        if win >= odds + 0.03:
+            self.stats["river_catch"] = self.stats.get("river_catch", 0) + 1
+            return "c"
+        return token
 
     def _small_bet_defense(self, token, state, hole, s):
         """Don't fold too much to small bets.

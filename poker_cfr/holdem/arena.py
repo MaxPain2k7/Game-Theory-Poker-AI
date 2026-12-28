@@ -46,6 +46,8 @@ DEPTHS = (25, 50, 100, 200)           # blueprint depths in big blinds
 PUSH_FOLD_BB = 10.0                   # at or below this the small blind only shoves or folds
 _MV_CACHE = {}                        # solved match values and push/fold ranges, shared by every match
 _PF_CACHE = {}
+CALLER_MIN_SEEN = 8                   # our bets it has faced before the no-bluff rule trusts its fold rate
+CALLER_MARGIN = 0.05                  # how far below break even its fold rate must be before bluffs stop
 
 
 def depth_for(stack_bb):
@@ -332,6 +334,9 @@ class ArenaPlayer:
         self.stats["blueprint"] += 1
         agent = self.agents[self._depth(eff_bb)]
         token = agent.act(state, hero)
+        if (self.defense and state.street > 0 and token.startswith("b") and state.to_call() == 0
+                and self.live.mode() not in ("station", "maniac", "jam")):
+            token = self._vs_caller(token, state, hole, s)
         if self.defense and state.street > 0 and self.live.mode() == "station":
             token = self._vs_station(token, state, hole, s)
         if self.defense and token == "f" and facing == "raise" and state.street > 0:
@@ -378,6 +383,28 @@ class ArenaPlayer:
             self.stats["bluff_catch"] = self.stats.get("bluff_catch", 0) + 1
             return "c"
         return token
+
+    def _vs_caller(self, token, state, hole, s):
+        """Don't bluff a bot that folds to bets less often than the bluff needs.
+
+        A bet of b into a pot p breaks even as a bluff when it folds more than b/(p+b) of
+        the time: half for a pot-sized bet, a third for a half-pot one. The blueprint bluffs
+        at the rate that works against a bot folding exactly that much. Against one that
+        folds less (Chipzen's G5PokerBot folds a third of the time and calls half), every
+        bluff loses chips, so a bet that isn't ahead of the hands it calls with becomes a
+        check. Value bets are left alone. Pure calling stations are handled by _vs_station."""
+        m = self.live
+        if m.vs_bet[2] < CALLER_MIN_SEEN:
+            return token
+        bet = int(token[1:]) - state.street_in[state.to_act]
+        need = bet / max(state.pot + bet, 1)
+        fold = m.fold_rate()
+        if fold >= need - CALLER_MARGIN:
+            return token
+        if self._equity_vs(hole, s.get("board", []), max(0.05, 1.0 - fold)) >= 0.5:
+            return token
+        self.stats["no_bluff"] = self.stats.get("no_bluff", 0) + 1
+        return "k"
 
     def _vs_station(self, token, state, hole, s):
         """After the flop against a bot that calls everything: never bluff, bet big for value.

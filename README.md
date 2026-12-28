@@ -445,6 +445,12 @@ Two more attacks built by reading the bot's public code, each in Chipzen's forma
 
 Neither beats the bot. It folds a few hands too many to tiny re-raises, but it fights back often enough that re-raising everything costs more than it wins, and its bet sizes don't give its hand away. No change was made. Both are named attacks now.
 
+### Not bluffing bots that call too much
+
+In live practice matches G5PokerBot won four in a row. The hand log showed why: it folds to only a third of our bets after the flop and calls about half, while a pot-sized bluff needs folds half the time to break even. The bot only stopped bluffing pure calling stations (folding 15% or less), so against G5 it bluffed at the full blueprint rate and lost those chips at showdown.
+
+`ArenaPlayer._vs_caller` now checks each post-flop bet: if the opponent's fold rate is more than 5 points below what that bet size needs, and our hand isn't ahead of the hands it calls with, the bet becomes a check. Value bets are untouched. Against an attacker built like G5, 1,000 matches each: 62.5% without the rule, 65.6% with it. Across nine other opponents (field clones and red team attacks, 300 matches each) the average change is +0.9 points and none moves beyond noise.
+
 ### Against the real Chipzen field
 
 Everything above was tested against bots I wrote. Chipzen published 248,000 hands between its 11 house bots, with every hole card shown ([Kaggle](https://www.kaggle.com/datasets/daveatchipzen/llm-poker-bots-248k-holdem-hands)), so the field itself can be rebuilt. `poker_cfr/holdem/field.py` replays every hand and records each action with its spot (position, what the bot faced, bet size, stack depth) and how strong the hand was (preflop rank, or equity against a random hand after the flop). Each bot becomes a table of what it does in each spot with each strength of hand, plus the raise sizes it uses. Where the data is thin, it backs off to coarser spots.

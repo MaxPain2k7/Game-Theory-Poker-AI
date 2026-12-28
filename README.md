@@ -475,6 +475,10 @@ River search re-solves every river decision for the exact bets that were made, s
 
 Moves stayed fast: median 0.7 seconds on the river, slowest 1.6. `CHIPZEN_SEARCH=0` turns it off.
 
+The red team against the bot with search on (150 matches each; our bot's win rate, earlier search-off result in brackets): escalation trap 66.0% (58.3%), size reader 58.7% (53.7%), big pot caller 58.0% (57.7%), rational maniac 56.7% (55.7%), bait and switch 74.7% (75.3%). The preflop presser first came out at 52.7% (61.0%), so it was rerun with both versions at 300 matches: 57.3% without search, 56.7% with it.
+
+Training the 100bb blueprint three times as long (2.19 billion iterations instead of 686 million) made no measurable difference: the longer-trained version scored -3.9 bb/100 against the original over 12,000 duplicate hands (95% CI -20.5 to +12.8), so the original blueprints stay.
+
 ### Against the real Chipzen field
 
 Everything above was tested against bots I wrote. Chipzen published 248,000 hands between its 11 house bots, with every hole card shown ([Kaggle](https://www.kaggle.com/datasets/daveatchipzen/llm-poker-bots-248k-holdem-hands)), so the field itself can be rebuilt. `poker_cfr/holdem/field.py` replays every hand and records each action with its spot (position, what the bot faced, bet size, stack depth) and how strong the hand was (preflop rank, or equity against a random hand after the flop). Each bot becomes a table of what it does in each spot with each strength of hand, plus the raise sizes it uses. Where the data is thin, it backs off to coarser spots.

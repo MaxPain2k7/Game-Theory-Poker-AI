@@ -23,7 +23,7 @@ You can also play the bot in a browser: open `docs/index.html`, or turn on GitHu
 | Showdown-only histories | naive counting thinks a nit folds a J 5% of the time (true 85%), EM recovers 81% |
 | No-limit hold'em bot vs a straightforward equity-based player | +74 bb/100 over 100,000 duplicate hands (95% CI +59 to +89) |
 | Real-time river search vs the plain bot | +45 bb/100 over 12,000 paired hands (95% CI +24 to +66) |
-| No-limit hold'em bot vs Slumbot | -1.8 bb/100 over 18,000 hands (95% CI -24.6 to +21.1) |
+| No-limit hold'em bot vs Slumbot (no search) | -20.6 bb/100 over 38,000 hands (95% CI -36.8 to -4.4); luck-adjusted +3.2 (CI -13.2 to +19.6) |
 | Arena bot vs an always-all-in bot | wins 67.5% of elimination matches (best possible 68.9%), the plain blueprint 47.2% |
 | Red team: 9 targeted attacks, a fuzzer and 60 random attackers | none beats the arena bot after fixing the five holes they found (worst was 11% before) |
 | Opponent memory across a season | about +3 points of match wins against steady opponents, no measurable loss to bots that switch style to abuse it |
@@ -257,9 +257,13 @@ The blueprint bot without search, in two separate runs:
 |---|---|---|---|---|---|---|
 | 1 | 8,000 | -11.7 bb/100 | -44.8 to +21.4 | 17 | 0 | 5 of 21,135 decisions |
 | 2 | 10,000 | +6.1 bb/100 | -25.3 to +37.6 | 30 | 0 | 6 of 26,553 decisions |
-| both | 18,000 | **-1.8 bb/100** | -24.6 to +21.1 | | | |
+| 3 | 10,000 | -39.4 bb/100 | -70.9 to -7.9 | 1 | 1 | 16 of 26,214 decisions |
+| 4 | 10,000 | -35.7 bb/100 | -68.7 to -2.7 | 0 | 0 | 13 of 26,406 decisions |
+| all four | 38,000 | **-20.6 bb/100** | -36.8 to -4.4 | | | |
 
-The interval includes zero, so after 18,000 hands this bot can't be told apart from break-even against Slumbot. It can't be said to beat it either: the true result could be a loss of up to about 25 bb/100. Going in, a loss under 100 bb/100 looked like a decent outcome for 90 minutes of training on two cores. The two runs disagree by 18 bb/100, which is well inside the noise. Slumbot deals the cards on its server, so duplicate dealing isn't possible here. Narrowing the interval to ±10 would take roughly 90,000 hands. The hand logs are in `results/slumbot_log.csv` and `results/slumbot_log_2.csv`.
+Slumbot also returns a baseline for every hand, which takes out much of the card luck. On that measure the four runs come to **+3.2 bb/100** (-13.2 to +19.6).
+
+Over 38,000 hands the raw result is a loss of about 20 bb/100 and the interval no longer includes zero, while the luck-adjusted result is break-even. Runs 3 and 4 were played on a different computer; the bot's preflop and post-flop frequencies matched the first two runs within a point, so the difference between the pairs looks like variance (run 3 lost 4,220 big blinds in 48 all-in pots and was ahead on every other hand, run 4 lost on the other hands instead). The fair summary is that the blueprint without search is roughly even with Slumbot or a little behind. Slumbot deals the cards on its server, so duplicate dealing isn't possible here. The hand logs are `results/slumbot_log.csv` to `results/slumbot_log_4.csv`.
 
 Run it with `--search` or `--turn-search` (and a separate `--log-dir`) to measure the searching versions too.
 
@@ -286,7 +290,7 @@ So the bot is exploitable for at least 1.2 big blinds per hand. For scale:
 | **this bot** | **1,209** |
 | Slumbot 2016 (from the paper) | 4,020 |
 
-Being less exploitable than Slumbot 2016 by this measure doesn't mean the bot is stronger: it only broke even with today's Slumbot above, and LBR only looks for one kind of leak. Since it never bets before the turn, preflop and flop leaks don't show up here at all. A real best response would win more than 1,209, maybe a lot more. Two other caveats: this measures the blueprint without search, and LBR sees the bot's range through the bot's own buckets, so it can't exploit what the buckets hide.
+Being less exploitable than Slumbot 2016 by this measure doesn't mean the bot is stronger: it is roughly even with or a little behind today's Slumbot above, and LBR only looks for one kind of leak. Since it never bets before the turn, preflop and flop leaks don't show up here at all. A real best response would win more than 1,209, maybe a lot more. Two other caveats: this measures the blueprint without search, and LBR sees the bot's range through the bot's own buckets, so it can't exploit what the buckets hide.
 
 ### Playing in an arena: any stack depth and bots that always shove
 
@@ -613,7 +617,7 @@ tests/               102 tests, checked against independent known values
 
 ## What's next
 
-- **Run the river search version against Slumbot** and compare it with the blueprint's -1.8 bb/100.
+- **Run the river search version against Slumbot** (`--search`) and compare it with the blueprint's -20.6 bb/100.
 - **LBR on the searching bot**, to see whether river search lowers the 1,209 mbb/hand found against the blueprint, and an LBR that also bets on the flop.
 - **Sharper histogram buckets**: exact river strength per runout and 100+ buckets, then rerun the head to head.
 - **Make turn search pay off**: the same river menu inside the turn solve as in the river search, then safe re-solving so the turn plan and the river play agree.

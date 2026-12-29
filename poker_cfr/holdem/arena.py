@@ -29,6 +29,7 @@ Routing for each decision:
 from __future__ import annotations
 
 import copy
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -96,6 +97,7 @@ class ArenaPlayer:
         self.small_shown = (0, 0)             # showdowns after small-bet defense calls: (count, strong hands)
         self.small_call_hand = None
         self.last_board = []
+        self.decisions = []
         self.stats = {"blueprint": 0, "push_fold": 0, "match_value": 0, "exploit_call": 0, "station": 0, "fallback": 0}
 
     # ---- match and hand events
@@ -118,6 +120,7 @@ class ArenaPlayer:
                          list(state.get("your_hole_cards", [])), stacks, bb, sb)
         for a in self.agents.values():
             a.new_hand()
+        self.decisions = []
 
     def round_result(self, result: dict):
         """Learn from the finished hand. Like decide, it never lets an error escape."""
@@ -296,12 +299,34 @@ class ArenaPlayer:
         """s: the turn state (phase, board, your_hole_cards, pot, your_stack, to_call,
         min_raise, max_raise, action_history) plus valid_actions. Returns (action, amount)."""
         valid = list(s.get("valid_actions", []))
+        start = time.time()
+        before = dict(self.stats)
+        searches = sum(getattr(a, "searches", 0) for a in self.agents.values())
         try:
-            return self._decide(s, valid)
+            out = self._decide(s, valid)
         except Exception:                      # never lose a match to a bug: play it safe
             self.stats["fallback"] += 1
             self.stats["error"] = self.stats.get("error", 0) + 1
-            return ("check", 0) if "check" in valid else ("fold", 0)
+            out = ("check", 0) if "check" in valid else ("fold", 0)
+        try:
+            self._note(s, out, before, searches, time.time() - start)
+        except Exception:
+            pass
+        return out
+
+    def _note(self, s, out, before, searches, took):
+        """One record per decision for the hand log: the spot, what we did and why."""
+        rules = [k for k, v in self.stats.items() if v != before.get(k, 0)]
+        if sum(getattr(a, "searches", 0) for a in self.agents.values()) > searches:
+            rules.append("river_search")
+        try:
+            mode = self.live.mode() if self.live is not None else None
+        except Exception:
+            mode = None
+        self.decisions.append({
+            "phase": s.get("phase"), "board": list(s.get("board", [])), "pot": s.get("pot"),
+            "to_call": s.get("to_call"), "stack": s.get("your_stack"), "action": out[0], "amount": out[1],
+            "rules": rules or ["blueprint"], "opp_mode": mode, "seconds": round(took, 3)})
 
     def _decide(self, s, valid):
         h = self.hand

@@ -10,3 +10,4 @@ chipzen.toml
 logs/
 opponent_memory.json
 hands_log.jsonl
+matches_log.jsonl

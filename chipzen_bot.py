@@ -36,6 +36,7 @@ from poker_cfr.holdem.memory import OpponentMemory
 
 TABLE = PreflopTable.load()
 HAND_LOG = Path(os.environ.get("CHIPZEN_HAND_LOG") or Path(__file__).resolve().parent / "hands_log.jsonl")
+MATCH_LOG = HAND_LOG.with_name("matches_log.jsonl")
 SEARCH = os.environ.get("CHIPZEN_SEARCH", "1") != "0"   # river search on; set CHIPZEN_SEARCH=0 to turn it off
 MEMORY = OpponentMemory(os.environ.get("CHIPZEN_MEMORY") or Path(__file__).resolve().parent / "opponent_memory.json")
 
@@ -78,6 +79,13 @@ class GameTheoryBot(Bot):
         self.player.match_start(match_info.get("game_config", {}), int(seat))
 
     def on_match_end(self, results: dict) -> None:
+        try:                                # keep the whole end-of-match message: it may reveal the decks
+            with open(MATCH_LOG, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "opponent": self.opponent,
+                                    "seat": self.player.me, "stats": dict(self.player.stats),
+                                    "message": results}, default=str) + "\n")
+        except Exception:
+            pass
         if self.opponent:
             try:
                 MEMORY.update(self.opponent, self.player.this_match)
@@ -108,9 +116,14 @@ class GameTheoryBot(Bot):
         server sent about the result, so lost matches can be gone through afterwards."""
         try:
             h = self.player.hand
+            board = list(self.player.last_board or [])
+            for x in result.get("showdown") or []:          # the full board, when a showdown shows it
+                cards = [c for c in (x.get("best_hand") or []) if c not in (x.get("hole_cards") or [])]
+                board += [c for c in cards if c not in board]
             line = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "opponent": self.opponent,
                     "seat": self.player.me, "hand": getattr(h, "number", None),
-                    "hole": list(getattr(h, "hole", []) or []), "board": list(self.player.last_board or []),
+                    "hole": list(getattr(h, "hole", []) or []), "board": board,
+                    "decisions": list(getattr(self.player, "decisions", [])),
                     "result": result}
             with open(HAND_LOG, "a", encoding="utf-8") as f:
                 f.write(json.dumps(line, default=str) + "\n")
